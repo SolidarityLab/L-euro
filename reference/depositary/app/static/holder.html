@@ -39,6 +39,15 @@
     <button id="enrolBtn">Създай партида с пасключ</button>
   </section>
 
+  <section id="claim" class="card hidden">
+    <p class="muted">Ваучер от <strong id="vIssuer"></strong></p>
+    <p><strong id="vTitle"></strong></p>
+    <p class="big" id="vAmount"></p>
+    <p class="muted" id="vTerms"></p>
+    <button id="claimBtn">Вземи ваучера с пасключ</button>
+    <p class="muted" id="vNote">Ваучерът влиза в партидата на това устройство. Линкът важи само веднъж.</p>
+  </section>
+
   <section id="confirm" class="card hidden">
     <p class="muted">Заявка за осребряване</p>
     <p><strong id="cAcceptor"></strong></p>
@@ -89,7 +98,7 @@ function requestOptions(o) {
   return {...o, challenge: unb64u(o.challenge), allowCredentials: (o.allowCredentials||[]).map(c => ({...c, id: unb64u(c.id)}))};
 }
 
-async function enrol() {
+async function enrol(voucher) {
   $("enrolBtn").disabled = true;
   try {
     const s = await api("/v0/enrol/start", {});
@@ -97,8 +106,9 @@ async function enrol() {
     const cred = {id: c.id, rawId: b64u(c.rawId), type: c.type, clientExtensionResults: {},
       response: {clientDataJSON: b64u(c.response.clientDataJSON), attestationObject: b64u(c.response.attestationObject),
                  transports: c.response.getTransports ? c.response.getTransports() : []}};
-    const r = await api("/v0/enrol/finish", {session: s.session, credential: cred});
+    const r = await api("/v0/enrol/finish", {session: s.session, credential: cred, voucher: voucher || undefined});
     setAcct(r.account);
+    if (voucher) { claimed(); return; }
     say("Партидата е създадена и в нея има тестов ваучер за 50,00 €.", "ok");
     await route();
   } catch (e) { say("Неуспешно създаване: " + e.message, "err"); }
@@ -114,6 +124,53 @@ async function loadAccount(acct) {
   const v = await api("/v0/accounts/" + encodeURIComponent(acct) + "/verify");
   $("chain").textContent = v.valid ? "· веригата от хешове е цяла ✓" : "· ВЕРИГАТА Е НАРУШЕНА";
   show("account"); show("log");
+}
+
+function assertion(a) {
+  return {id: a.id, rawId: b64u(a.rawId), type: a.type, clientExtensionResults: {},
+    response: {clientDataJSON: b64u(a.response.clientDataJSON), authenticatorData: b64u(a.response.authenticatorData),
+               signature: b64u(a.response.signature), userHandle: a.response.userHandle ? b64u(a.response.userHandle) : null}};
+}
+
+const STATES = {claimed: "Този ваучер вече е взет.", revoked: "Издателят е анулирал този ваучер.",
+                expired: "Срокът за взимане на този ваучер е изтекъл."};
+let voucher = null;
+async function showVoucher(code, acct) {
+  let v;
+  try { v = await api("/v0/vouchers/" + encodeURIComponent(code)); }
+  catch { say("Няма такъв ваучер. Провери линка.", "err"); return; }
+  voucher = code;
+  $("vIssuer").textContent = v.issuer;
+  $("vTitle").textContent = v.title;
+  $("vAmount").textContent = fmt(v.amount, v.unit);
+  const days = (v.validUntil.match(/^P(\d+)D$/) || [])[1];
+  $("vTerms").textContent = [days ? `Важи ${days} дни след взимане` : "", v.claimUntil ? "Вземи до " + v.claimUntil.slice(0,10) : "",
+    v.acceptors.length ? "Приема се в: " + v.acceptors.join(", ") : ""].filter(Boolean).join(" · ");
+  $("claimBtn").textContent = acct ? "Вземи ваучера с пасключ" : "Създай партида и вземи ваучера";
+  $("claimBtn").classList.toggle("hidden", v.status !== "issued");
+  $("vNote").textContent = v.status === "issued" ? "Ваучерът влиза в партидата на това устройство. Линкът важи само веднъж." : STATES[v.status] || "";
+  show("claim");
+}
+
+async function claimVoucher() {
+  const acct = getAcct();
+  if (!acct) return enrol(voucher);
+  $("claimBtn").disabled = true;
+  try {
+    const s = await api("/v0/vouchers/" + encodeURIComponent(voucher) + "/claim/start", {account: acct});
+    const a = await navigator.credentials.get({publicKey: requestOptions(s.options)});
+    await api("/v0/vouchers/claim/finish", {session: s.session, credential: assertion(a)});
+    await claimed();
+  } catch (e) { say("Ваучерът не е взет: " + e.message, "err"); }
+  $("claimBtn").disabled = false;
+}
+
+async function claimed() {
+  const amount = $("vAmount").textContent;
+  history.replaceState(null, "", "/app/");
+  show("claim", false);
+  await route();
+  say("Ваучерът за " + amount + " е в партидата ти.", "ok");
 }
 
 let pending = null;
@@ -135,10 +192,7 @@ async function confirmRedeem() {
   $("confirmBtn").disabled = true;
   try {
     const a = await navigator.credentials.get({publicKey: requestOptions(pending.options)});
-    const cred = {id: a.id, rawId: b64u(a.rawId), type: a.type, clientExtensionResults: {},
-      response: {clientDataJSON: b64u(a.response.clientDataJSON), authenticatorData: b64u(a.response.authenticatorData),
-                 signature: b64u(a.response.signature), userHandle: a.response.userHandle ? b64u(a.response.userHandle) : null}};
-    const r = await api("/v0/redeem/finish", {session: pending.session, credential: cred});
+    const r = await api("/v0/redeem/finish", {session: pending.session, credential: assertion(a)});
     show("confirm", false);
     say(`Платено: ${fmt(r.result.amount, r.result.unit)}` + (r.result.balanceAfter !== undefined ? `. Остават ${fmt(r.result.balanceAfter, r.result.unit)}.` : "."), "ok");
     history.replaceState(null, "", "/app/");
@@ -150,6 +204,12 @@ async function confirmRedeem() {
 async function route() {
   if (!window.PublicKeyCredential) { say("Този браузър не поддържа пасключове.", "err"); return; }
   const acct = getAcct();
+  const vm = location.pathname.match(/^\/v\/([A-Za-z0-9_-]+)/);
+  if (vm) {
+    await showVoucher(vm[1], acct);
+    if (acct) { try { await loadAccount(acct); } catch {} }
+    return;
+  }
   const m = location.hash.match(/[#&]r=([A-Za-z0-9_-]+)/);
   const q = location.hash.match(/[#&]q=([A-Za-z0-9_-]+)/);
   let req = null;
@@ -161,7 +221,8 @@ async function route() {
   if (req) await startRedeem(acct, req);
 }
 
-$("enrolBtn").onclick = enrol;
+$("enrolBtn").onclick = () => enrol();
+$("claimBtn").onclick = claimVoucher;
 $("confirmBtn").onclick = confirmRedeem;
 window.addEventListener("hashchange", route);
 route();

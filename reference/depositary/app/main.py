@@ -20,7 +20,8 @@ import segno
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import Cookie, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from webauthn import (
@@ -299,6 +300,10 @@ def enrol_finish(body: dict):
         cur.execute("INSERT INTO accounts (ref) VALUES (%s)", (ref,))
         cur.execute("INSERT INTO credentials (id, account_ref, public_key, sign_count) VALUES (%s,%s,%s,%s)",
                     (crypto.b64u(v.credential_id), ref, v.credential_public_key, v.sign_count))
+        if body.get("voucher"):
+            # Enrolment from a voucher link: load that voucher instead of the demo one.
+            ent = claim_voucher(cur, str(body["voucher"]), ref)
+            return {"account": ref, "entitlement": ent["id"], "voucher": body["voucher"]}
         ent = issue_and_load(cur, ref, {
             "form": "voucher", "programme": "urn:l-euro:programme:demo-meal",
             "issuer": {"id": "urn:l-euro:demo:issuer"},
@@ -376,6 +381,9 @@ def find_entitlement(conn, account: str, req: dict):
         "AND (valid_until IS NULL OR valid_until > now()) AND balance >= %s ORDER BY valid_until NULLS LAST",
         (account, req["unit"], req["goodsClass"]["scheme"], Decimal(str(req["amount"])))).fetchall()
     for r in rows:
+        allowed = (r["doc"].get("acceptanceNetwork") or {}).get("acceptors")
+        if allowed and req["acceptor"] not in allowed:
+            continue
         if covers(r["goods_code"], req["goodsClass"]["code"]) and (
                 r["divisible"] or Decimal(str(req["amount"])) == Decimal(str(req["amount"])).to_integral_value()):
             return r
@@ -473,7 +481,7 @@ def get_offer_version(acceptor_id: str, offer_hash: str):
 
 @app.post("/v0/demo/acceptors")
 def demo_register_acceptor(body: dict):
-    """Demo mode: a reference supplier app registers a supplier's public key."""
+    """Demo mode: a supplier system (for example Syndical) registers a supplier's public key."""
     if not DEMO:
         fail(404, "not_found", "demo disabled")
     aid = str(body.get("id", ""))
@@ -642,6 +650,408 @@ def demo_request_get(nonce: str):
     return get_relayed(nonce)
 
 
+# --- vouchers as links (/v/<code>) -----------------------------------------
+#
+# An issuer creates a batch of vouchers. Each voucher is a one-time code; its
+# link opens the holder app, and whoever confirms with a passkey gets the
+# entitlement loaded into their account. The issuer sees per voucher only
+# whether it was claimed, and spending only as totals per batch.
+
+ISSUER_COOKIE = "leuro_issuer"
+ISSUER_SESSION = timedelta(hours=12)
+MAX_BATCH = 200
+
+
+def voucher_link(code: str) -> str:
+    return f"{ORIGIN}/v/{code}"
+
+
+def voucher_state(v: dict) -> str:
+    if v["status"] == "revoked":
+        return "revoked"
+    if v["status"] == "issued":
+        return "expired" if v["claim_until"] and v["claim_until"] < now() else "issued"
+    return "expired" if v.get("valid_until") and v["valid_until"] < now() else "claimed"
+
+
+def claim_voucher(cur, code: str, account: str) -> dict:
+    """Atomically turn an unclaimed voucher into an entitlement of the account."""
+    v = cur.execute("SELECT v.*, b.template, b.issuer_id, b.claim_until FROM vouchers v "
+                    "JOIN voucher_batches b ON b.id=v.batch_id WHERE v.code=%s FOR UPDATE OF v", (code,)).fetchone()
+    if not v:
+        fail(404, "not_found", "unknown voucher")
+    if v["status"] == "claimed":
+        e = cur.execute("SELECT doc, account_ref FROM entitlements WHERE id=%s", (v["entitlement_id"],)).fetchone()
+        if e["account_ref"] == account:
+            return e["doc"]
+        fail(409, "claimed", "this voucher has already been claimed")
+    if v["status"] == "revoked":
+        fail(410, "revoked", "this voucher has been revoked by its issuer")
+    if v["claim_until"] and v["claim_until"] < now():
+        fail(410, "expired", "the claim period of this voucher has ended")
+    ent = issue_and_load(cur, account, v["template"], f"issuer:{v['issuer_id']}")
+    cur.execute("UPDATE vouchers SET status='claimed', entitlement_id=%s, claimed_at=now() WHERE code=%s",
+                (ent["id"], code))
+    return ent
+
+
+@app.get("/v0/vouchers/{code}")
+def voucher_preview(code: str):
+    """Public preview for whoever holds the link: what the voucher gives, not who holds it."""
+    with db() as conn:
+        v = conn.execute(
+            "SELECT v.status, v.entitlement_id, b.title, b.template, b.claim_until, i.name AS issuer, "
+            "e.valid_until FROM vouchers v JOIN voucher_batches b ON b.id=v.batch_id "
+            "JOIN issuers i ON i.id=b.issuer_id LEFT JOIN entitlements e ON e.id=v.entitlement_id "
+            "WHERE v.code=%s", (code,)).fetchone()
+        if not v:
+            fail(404, "not_found", "unknown voucher")
+        t = v["template"]
+        ids = (t.get("acceptanceNetwork") or {}).get("acceptors") or []
+        names = [r["name"] for r in conn.execute("SELECT name FROM acceptors WHERE id = ANY(%s) ORDER BY name",
+                                                 (ids,)).fetchall()] if ids else []
+    return {"code": code, "title": v["title"], "issuer": v["issuer"], "amount": num(t["nominal"]),
+            "unit": t["unit"], "goodsClass": t["goodsClass"], "validUntil": t["validUntil"],
+            "claimUntil": iso(v["claim_until"]) if v["claim_until"] else None,
+            "acceptors": names, "status": voucher_state(v)}
+
+
+@app.post("/v0/vouchers/{code}/claim/start")
+def voucher_claim_start(code: str, body: dict):
+    account = body.get("account")
+    with db() as conn:
+        conn.execute("DELETE FROM sessions WHERE expires_at < now()")
+        if not conn.execute("SELECT 1 FROM accounts WHERE ref=%s", (account,)).fetchone():
+            fail(404, "not_found", "unknown account")
+        if not conn.execute("SELECT 1 FROM vouchers WHERE code=%s", (code,)).fetchone():
+            fail(404, "not_found", "unknown voucher")
+        creds = conn.execute("SELECT id FROM credentials WHERE account_ref=%s", (account,)).fetchall()
+        challenge = crypto.sha256(b"l-euro:claim:" + code.encode() + account.encode() + secrets.token_bytes(16))
+        opts = generate_authentication_options(
+            rp_id=DOMAIN, challenge=challenge, timeout=120000,
+            allow_credentials=[PublicKeyCredentialDescriptor(id=crypto.b64u_dec(c["id"])) for c in creds],
+            user_verification=UserVerificationRequirement.REQUIRED)
+        sid = new_id("ses_")
+        conn.execute("INSERT INTO sessions (id, kind, account_ref, challenge, data, expires_at) "
+                     "VALUES (%s,'claim',%s,%s,%s,%s)", (sid, account, challenge, Jsonb({"code": code}),
+                                                         now() + CEREMONY))
+    return {"session": sid, "options": json.loads(options_to_json(opts))}
+
+
+@app.post("/v0/vouchers/claim/finish")
+def voucher_claim_finish(body: dict):
+    cred = body.get("credential") or {}
+    with db() as conn, conn.cursor() as cur:
+        s = cur.execute("DELETE FROM sessions WHERE id=%s AND kind='claim' AND expires_at > now() RETURNING *",
+                        (body.get("session"),)).fetchone()
+        if not s:
+            fail(400, "session", "unknown or expired session")
+        c = cur.execute("SELECT * FROM credentials WHERE id=%s AND account_ref=%s",
+                        (cred.get("id"), s["account_ref"])).fetchone()
+        if not c:
+            fail(400, "credential", "passkey is not registered for this account")
+        try:
+            v = verify_authentication_response(
+                credential=cred, expected_challenge=s["challenge"], expected_rp_id=DOMAIN,
+                expected_origin=ORIGIN, credential_public_key=bytes(c["public_key"]),
+                credential_current_sign_count=c["sign_count"], require_user_verification=True)
+        except Exception as e:
+            fail(400, "webauthn", f"passkey check failed: {e}")
+        cur.execute("UPDATE credentials SET sign_count=%s WHERE id=%s", (v.new_sign_count, c["id"]))
+        ent = claim_voucher(cur, s["data"]["code"], s["account_ref"])
+    return {"status": "claimed", "entitlement": ent["id"], "amount": num(ent["nominal"]), "unit": ent["unit"]}
+
+
+# --- issuer dashboard (/issuer/) --------------------------------------------
+
+def set_issuer_cookie(cur, resp: Response, issuer_id: str):
+    token = secrets.token_urlsafe(32)
+    cur.execute("DELETE FROM issuer_sessions WHERE expires_at < now()")
+    cur.execute("INSERT INTO issuer_sessions VALUES (%s,%s,%s)",
+                (crypto.b64u(crypto.sha256(token.encode())), issuer_id, now() + ISSUER_SESSION))
+    resp.set_cookie(ISSUER_COOKIE, token, max_age=int(ISSUER_SESSION.total_seconds()), httponly=True,
+                    secure=ORIGIN.startswith("https://"), samesite="strict", path="/")
+
+
+def current_issuer(conn, token: str | None) -> dict:
+    if not token:
+        fail(401, "login", "sign in as an issuer first")
+    row = conn.execute("SELECT i.* FROM issuer_sessions s JOIN issuers i ON i.id=s.issuer_id "
+                       "WHERE s.token_hash=%s AND s.expires_at > now()",
+                       (crypto.b64u(crypto.sha256(token.encode())),)).fetchone()
+    if not row:
+        fail(401, "login", "sign in as an issuer first")
+    return row
+
+
+@app.post("/v0/issuer/signup/start")
+def issuer_signup_start(body: dict):
+    """Demo mode: anyone may open a test issuer with a passkey."""
+    if not DEMO:
+        fail(403, "demo_disabled", "issuer self-service is only available in demo mode")
+    name = str(body.get("name") or "").strip()[:120]
+    if not name:
+        fail(422, "schema", "name is required")
+    with db() as conn:
+        conn.execute("DELETE FROM sessions WHERE expires_at < now()")
+        if conn.execute("SELECT count(*) AS n FROM issuers").fetchone()["n"] >= 200:
+            fail(429, "demo_full", "demo issuer limit reached")
+        iid = new_id("urn:l-euro:demo:issuer:")
+        opts = generate_registration_options(
+            rp_id=DOMAIN, rp_name="L-euro (тест)", user_id=iid.encode(), user_name=f"Издател: {name}",
+            user_display_name=f"L-euro издател · {name}", timeout=120000,
+            authenticator_selection=AuthenticatorSelectionCriteria(
+                resident_key=ResidentKeyRequirement.REQUIRED,
+                user_verification=UserVerificationRequirement.REQUIRED))
+        sid = new_id("ses_")
+        conn.execute("INSERT INTO sessions (id, kind, account_ref, challenge, data, expires_at) "
+                     "VALUES (%s,'issuer-signup',%s,%s,%s,%s)",
+                     (sid, iid, opts.challenge, Jsonb({"name": name}), now() + CEREMONY))
+    return {"session": sid, "options": json.loads(options_to_json(opts))}
+
+
+@app.post("/v0/issuer/signup/finish")
+def issuer_signup_finish(body: dict, response: Response):
+    with db() as conn, conn.cursor() as cur:
+        s = cur.execute("DELETE FROM sessions WHERE id=%s AND kind='issuer-signup' AND expires_at > now() "
+                        "RETURNING *", (body.get("session"),)).fetchone()
+        if not s:
+            fail(400, "session", "unknown or expired session")
+        try:
+            v = verify_registration_response(credential=body["credential"], expected_challenge=s["challenge"],
+                                             expected_rp_id=DOMAIN, expected_origin=ORIGIN,
+                                             require_user_verification=True)
+        except Exception as e:
+            fail(400, "webauthn", f"passkey registration failed: {e}")
+        iid = s["account_ref"]
+        cur.execute("INSERT INTO issuers (id, name) VALUES (%s,%s)", (iid, s["data"]["name"]))
+        cur.execute("INSERT INTO issuer_credentials (id, issuer_id, public_key, sign_count) VALUES (%s,%s,%s,%s)",
+                    (crypto.b64u(v.credential_id), iid, v.credential_public_key, v.sign_count))
+        set_issuer_cookie(cur, response, iid)
+    return {"issuer": iid, "name": s["data"]["name"]}
+
+
+@app.post("/v0/issuer/login/start")
+def issuer_login_start():
+    opts = generate_authentication_options(rp_id=DOMAIN, timeout=120000,
+                                           user_verification=UserVerificationRequirement.REQUIRED)
+    sid = new_id("ses_")
+    with db() as conn:
+        conn.execute("DELETE FROM sessions WHERE expires_at < now()")
+        conn.execute("INSERT INTO sessions (id, kind, challenge, expires_at) VALUES (%s,'issuer-login',%s,%s)",
+                     (sid, opts.challenge, now() + CEREMONY))
+    return {"session": sid, "options": json.loads(options_to_json(opts))}
+
+
+@app.post("/v0/issuer/login/finish")
+def issuer_login_finish(body: dict, response: Response):
+    cred = body.get("credential") or {}
+    with db() as conn, conn.cursor() as cur:
+        s = cur.execute("DELETE FROM sessions WHERE id=%s AND kind='issuer-login' AND expires_at > now() "
+                        "RETURNING *", (body.get("session"),)).fetchone()
+        if not s:
+            fail(400, "session", "unknown or expired session")
+        c = cur.execute("SELECT c.*, i.name FROM issuer_credentials c JOIN issuers i ON i.id=c.issuer_id "
+                        "WHERE c.id=%s", (cred.get("id"),)).fetchone()
+        if not c:
+            fail(400, "credential", "this passkey does not belong to an issuer on this node")
+        try:
+            v = verify_authentication_response(
+                credential=cred, expected_challenge=s["challenge"], expected_rp_id=DOMAIN,
+                expected_origin=ORIGIN, credential_public_key=bytes(c["public_key"]),
+                credential_current_sign_count=c["sign_count"], require_user_verification=True)
+        except Exception as e:
+            fail(400, "webauthn", f"passkey check failed: {e}")
+        cur.execute("UPDATE issuer_credentials SET sign_count=%s WHERE id=%s", (v.new_sign_count, c["id"]))
+        set_issuer_cookie(cur, response, c["issuer_id"])
+    return {"issuer": c["issuer_id"], "name": c["name"]}
+
+
+@app.post("/v0/issuer/logout")
+def issuer_logout(response: Response, leuro_issuer: str | None = Cookie(None)):
+    if leuro_issuer:
+        with db() as conn:
+            conn.execute("DELETE FROM issuer_sessions WHERE token_hash=%s",
+                         (crypto.b64u(crypto.sha256(leuro_issuer.encode())),))
+    response.delete_cookie(ISSUER_COOKIE, path="/")
+    return {"ok": True}
+
+
+@app.get("/v0/issuer/me")
+def issuer_me(leuro_issuer: str | None = Cookie(None)):
+    with db() as conn:
+        i = current_issuer(conn, leuro_issuer)
+    return {"issuer": i["id"], "name": i["name"]}
+
+
+@app.get("/v0/issuer/acceptors")
+def issuer_acceptors(leuro_issuer: str | None = Cookie(None)):
+    """Acceptors registered at this node, to restrict where a batch may be used."""
+    with db() as conn:
+        current_issuer(conn, leuro_issuer)
+        rows = conn.execute("SELECT id, name FROM acceptors ORDER BY name").fetchall()
+    return {"acceptors": rows}
+
+
+def batch_template(issuer: dict, batch_id: str, body: dict) -> tuple[dict, datetime | None]:
+    title = str(body.get("title") or "").strip()[:120]
+    try:
+        amount = Decimal(str(body.get("amount"))).quantize(Decimal("0.01"))
+    except Exception:
+        fail(422, "schema", "amount must be a number")
+    days, count = body.get("validDays", 30), body.get("count")
+    code = str(body.get("goodsCode") or DEMO_GOODS["code"])
+    acceptors = body.get("acceptors") or []
+    if not title:
+        fail(422, "schema", "title is required")
+    if not (Decimal("0.01") <= amount <= Decimal("500")):
+        fail(422, "schema", "amount must be between 0.01 and 500")
+    if not isinstance(count, int) or not 1 <= count <= MAX_BATCH:
+        fail(422, "schema", f"count must be between 1 and {MAX_BATCH}")
+    if not isinstance(days, int) or not 1 <= days <= 366:
+        fail(422, "schema", "validDays must be between 1 and 366")
+    if not re.fullmatch(r"\d{2}(\.\d{1,2}){0,3}", code):
+        fail(422, "schema", "goodsCode must be a COICOP-2018 code such as 11.1")
+    if not isinstance(acceptors, list) or not all(isinstance(a, str) for a in acceptors):
+        fail(422, "schema", "acceptors must be a list of acceptor ids")
+    claim_until = None
+    if body.get("claimUntil"):
+        try:
+            claim_until = datetime.fromisoformat(str(body["claimUntil"])[:10]).replace(
+                tzinfo=timezone.utc) + timedelta(days=1, seconds=-1)
+        except ValueError:
+            fail(422, "schema", "claimUntil must be a date YYYY-MM-DD")
+        if claim_until < now():
+            fail(422, "schema", "claimUntil is in the past")
+    network = {"category": "catering", **({"acceptors": acceptors} if acceptors else {})}
+    t = {"form": "voucher", "programme": f"urn:l-euro:programme:{batch_id}",
+         "issuer": {"id": issuer["id"]},
+         "payers": [{"party": {"id": issuer["id"]}, "share": 1}],
+         "acceptanceNetwork": network, "unit": "EUR", "nominal": num(amount),
+         "goodsClass": {"scheme": "COICOP-2018", "code": code}, "divisible": bool(body.get("divisible", True)),
+         "validFrom": "load", "validUntil": f"P{days}D", "transferable": False, "convertible": False,
+         "coverMode": "prepaid", "remainderRule": "extinguish",
+         "signature": "DEMO-UNSIGNED", "revocationUri": f"{ORIGIN}/v0/revocation"}
+    ENTITLEMENT_SCHEMA.validate({**t, "id": "urn:l-euro:entitlement:check", "holder": {"ref": "acct_check"},
+                                 "balance": t["nominal"], "status": "loaded"})
+    return t, claim_until
+
+
+BATCH_TOTALS = """
+SELECT b.id, b.title, b.nominal, b.unit, b.claim_until, b.created_at, b.template,
+  count(v.code) AS total,
+  count(*) FILTER (WHERE v.status='issued' AND (b.claim_until IS NULL OR b.claim_until > now())) AS issued,
+  count(*) FILTER (WHERE v.status='claimed') AS claimed,
+  count(*) FILTER (WHERE v.status='revoked') AS revoked,
+  count(*) FILTER (WHERE v.status='issued' AND b.claim_until <= now()) AS unclaimed_expired,
+  count(*) FILTER (WHERE v.status='claimed' AND e.balance = 0) AS used_up,
+  coalesce(sum(b.nominal - e.balance) FILTER (WHERE v.status='claimed'), 0) AS redeemed,
+  coalesce(sum(e.balance) FILTER (WHERE v.status='claimed' AND e.valid_until > now()), 0) AS outstanding,
+  coalesce(sum(e.balance) FILTER (WHERE v.status='claimed' AND e.valid_until <= now()), 0) AS lapsed
+FROM voucher_batches b LEFT JOIN vouchers v ON v.batch_id=b.id LEFT JOIN entitlements e ON e.id=v.entitlement_id
+WHERE b.issuer_id=%s {extra} GROUP BY b.id ORDER BY b.created_at DESC
+"""
+
+
+def batch_view(r: dict) -> dict:
+    t = r["template"]
+    return {"id": r["id"], "title": r["title"], "amount": num(r["nominal"]), "unit": r["unit"],
+            "goodsClass": t["goodsClass"], "validUntil": t["validUntil"],
+            "acceptors": (t.get("acceptanceNetwork") or {}).get("acceptors") or [],
+            "claimUntil": iso(r["claim_until"]) if r["claim_until"] else None, "createdAt": iso(r["created_at"]),
+            "counts": {k: r[k] for k in ("total", "issued", "claimed", "revoked", "unclaimed_expired", "used_up")},
+            "totals": {"issued": num(r["nominal"] * r["total"]), "redeemed": num(r["redeemed"]),
+                       "outstanding": num(r["outstanding"]), "lapsed": num(r["lapsed"])}}
+
+
+@app.get("/v0/issuer/batches")
+def issuer_batches(leuro_issuer: str | None = Cookie(None)):
+    with db() as conn:
+        i = current_issuer(conn, leuro_issuer)
+        rows = conn.execute(BATCH_TOTALS.format(extra=""), (i["id"],)).fetchall()
+    return {"batches": [batch_view(r) for r in rows]}
+
+
+@app.post("/v0/issuer/batches")
+def issuer_create_batch(body: dict, leuro_issuer: str | None = Cookie(None)):
+    with db() as conn, conn.cursor() as cur:
+        i = current_issuer(cur, leuro_issuer)
+        n = cur.execute("SELECT count(*) AS n FROM vouchers v JOIN voucher_batches b ON b.id=v.batch_id "
+                        "WHERE b.issuer_id=%s", (i["id"],)).fetchone()["n"]
+        if DEMO and n + int(body.get("count") or 0) > 2000:
+            fail(429, "demo_full", "demo limit of 2000 vouchers per issuer reached")
+        bid = new_id("batch_")
+        t, claim_until = batch_template(i, bid, body)
+        cur.execute("INSERT INTO voucher_batches (id, issuer_id, title, template, nominal, unit, claim_until) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s)", (bid, i["id"], str(body["title"]).strip()[:120], Jsonb(t),
+                                                     Decimal(str(t["nominal"])), t["unit"], claim_until))
+        for k in range(body["count"]):
+            cur.execute("INSERT INTO vouchers (code, batch_id, seq, status) VALUES (%s,%s,%s,'issued')",
+                        (crypto.b64u(secrets.token_bytes(12)), bid, k + 1))
+    return issuer_batch(bid, leuro_issuer=leuro_issuer)
+
+
+def own_batch(conn, issuer: dict, batch_id: str) -> dict:
+    r = conn.execute(BATCH_TOTALS.format(extra="AND b.id=%s"), (issuer["id"], batch_id)).fetchone()
+    if not r:
+        fail(404, "not_found", "unknown batch")
+    return r
+
+
+def batch_vouchers(conn, batch_id: str) -> list[dict]:
+    return conn.execute("SELECT v.code, v.seq, v.status, v.claimed_at, b.claim_until, e.valid_until "
+                        "FROM vouchers v JOIN voucher_batches b ON b.id=v.batch_id "
+                        "LEFT JOIN entitlements e ON e.id=v.entitlement_id WHERE v.batch_id=%s ORDER BY v.seq",
+                        (batch_id,)).fetchall()
+
+
+@app.get("/v0/issuer/batches/{batch_id}")
+def issuer_batch(batch_id: str, qr: int = 0, leuro_issuer: str | None = Cookie(None)):
+    """Batch detail. Per voucher: link and whether it was claimed, never its balance or use."""
+    with db() as conn:
+        i = current_issuer(conn, leuro_issuer)
+        b = batch_view(own_batch(conn, i, batch_id))
+        vs = batch_vouchers(conn, batch_id)
+    out = []
+    for v in vs:
+        item = {"seq": v["seq"], "code": v["code"], "link": voucher_link(v["code"]), "status": voucher_state(v),
+                "claimedOn": v["claimed_at"].date().isoformat() if v["claimed_at"] else None}
+        if qr:
+            item["qrSvg"] = segno.make(item["link"], error="m").svg_inline(scale=4, border=2, omitsize=True)
+        out.append(item)
+    return {**b, "vouchers": out}
+
+
+@app.get("/v0/issuer/batches/{batch_id}/csv")
+def issuer_batch_csv(batch_id: str, leuro_issuer: str | None = Cookie(None)):
+    with db() as conn:
+        i = current_issuer(conn, leuro_issuer)
+        b = own_batch(conn, i, batch_id)
+        vs = batch_vouchers(conn, batch_id)
+    lines = ["seq,code,link,amount,unit,status"] + [
+        f"{v['seq']},{v['code']},{voucher_link(v['code'])},{num(b['nominal'])},{b['unit']},{voucher_state(v)}"
+        for v in vs]
+    return PlainTextResponse("\n".join(lines) + "\n", media_type="text/csv; charset=utf-8", headers={
+        "Content-Disposition": f'attachment; filename="l-euro-{batch_id}.csv"'})
+
+
+@app.post("/v0/issuer/batches/{batch_id}/revoke")
+def issuer_revoke(batch_id: str, body: dict, leuro_issuer: str | None = Cookie(None)):
+    """Revoke unclaimed vouchers: all of the batch, or the listed codes. Claimed ones stay with their holders."""
+    codes = body.get("codes")
+    with db() as conn:
+        i = current_issuer(conn, leuro_issuer)
+        own_batch(conn, i, batch_id)
+        if codes is None:
+            rows = conn.execute("UPDATE vouchers SET status='revoked', revoked_at=now() "
+                                "WHERE batch_id=%s AND status='issued' RETURNING code", (batch_id,)).fetchall()
+        else:
+            rows = conn.execute("UPDATE vouchers SET status='revoked', revoked_at=now() WHERE batch_id=%s "
+                                "AND status='issued' AND code = ANY(%s) RETURNING code",
+                                (batch_id, [str(c) for c in codes])).fetchall()
+    return {"revoked": [r["code"] for r in rows]}
+
+
 # --- pages ------------------------------------------------------------------
 
 @app.get("/app/")
@@ -652,3 +1062,14 @@ def holder_page():
 @app.get("/app/acceptor")
 def acceptor_page():
     return FileResponse(HERE / "static" / "acceptor.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/v/{code}")
+def voucher_page(code: str):
+    """A voucher link opens the holder app in claim mode."""
+    return FileResponse(HERE / "static" / "holder.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/issuer/")
+def issuer_page():
+    return FileResponse(HERE / "static" / "issuer.html", headers={"Cache-Control": "no-store"})

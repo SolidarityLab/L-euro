@@ -1,0 +1,264 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: EUPL-1.2 -->
+<html lang="bg">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>L-euro – издател на ваучери</title>
+<style>
+  :root { --bg:#f6f7f5; --fg:#1d2420; --muted:#5d6862; --card:#fff; --line:#dfe3df; --accent:#1f7a4d; --warn:#a14a1a; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#121614; --fg:#e7ece9; --muted:#9aa69f; --card:#1b201d; --line:#2c332f; --accent:#46b981; --warn:#e39566; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--fg); }
+  main { max-width:960px; margin:0 auto; padding:20px 16px 48px; }
+  h1 { font-size:1.3rem; margin:0 0 4px; } h2 { font-size:1.05rem; margin:0 0 12px; }
+  .sub, .muted { color:var(--muted); font-size:.9rem; } .sub { margin:0 0 20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin:0 0 16px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:12px; }
+  label { display:block; font-size:.85rem; color:var(--muted); }
+  input, select { font:inherit; width:100%; padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--fg); margin-top:2px; }
+  input[type=checkbox] { width:auto; margin-right:6px; }
+  button, a.btn { font:inherit; font-weight:600; border:0; border-radius:10px; padding:9px 14px; background:var(--accent); color:#fff; cursor:pointer; text-decoration:none; display:inline-block; }
+  button.secondary, a.btn.secondary { background:transparent; color:var(--accent); border:1px solid var(--line); }
+  button.danger { background:transparent; color:var(--warn); border:1px solid var(--line); }
+  button.link { background:none; color:var(--accent); padding:0; font-weight:500; }
+  button:disabled { opacity:.5; }
+  table { width:100%; border-collapse:collapse; font-size:.88rem; }
+  th, td { text-align:left; padding:7px 6px; border-top:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:500; border-top:0; }
+  td.n, th.n { text-align:right; font-variant-numeric:tabular-nums; }
+  .table-wrap { overflow-x:auto; }
+  .stat { font-size:1.4rem; font-weight:650; }
+  .pill { font-size:.78rem; padding:1px 8px; border-radius:99px; border:1px solid var(--line); white-space:nowrap; }
+  .pill.issued { color:var(--accent); } .pill.revoked, .pill.expired { color:var(--warn); }
+  .err { color:var(--warn); } .ok { color:var(--accent); font-weight:650; }
+  code { font-size:.8rem; word-break:break-all; }
+  .hidden { display:none !important; }
+  #sheet { display:none; }
+  @media print {
+    body { background:#fff; color:#000; }
+    main > *:not(#sheet) { display:none !important; }
+    #sheet { display:grid !important; grid-template-columns:repeat(3, 1fr); gap:6mm; }
+    .ticket { border:1px dashed #999; border-radius:3mm; padding:4mm; text-align:center; break-inside:avoid; font-size:9pt; }
+    .ticket svg { width:38mm; height:38mm; }
+    .ticket .amt { font-size:16pt; font-weight:700; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <div class="row" style="justify-content:space-between">
+    <div><h1>L-euro · издател на ваучери</h1>
+      <p class="sub">Тестов възел. Демо ваучерите нямат парична стойност.</p></div>
+    <div id="who" class="row hidden"><span id="whoName" class="muted"></span><button class="secondary" id="logoutBtn">Изход</button></div>
+  </div>
+
+  <div id="msg" class="card hidden"></div>
+
+  <section id="login" class="card hidden">
+    <h2>Вход за издатели</h2>
+    <p class="muted">Издателят (община, работодател, фонд) пуска партиди ваучери. Всеки ваучер е еднократен линк: получателят го отваря с камерата и го взима в своята партида с пасключ. Продуктите и менютата остават при доставчиците.</p>
+    <div class="row" style="margin-top:12px"><button id="loginBtn">Вход с пасключ</button></div>
+    <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
+    <div class="grid">
+      <label>Име на тестовия издател<input id="signName" maxlength="120" placeholder="напр. Община Тест"></label>
+    </div>
+    <div class="row" style="margin-top:12px"><button class="secondary" id="signupBtn">Създай издател с пасключ</button></div>
+  </section>
+
+  <section id="create" class="card hidden">
+    <h2>Нова партида ваучери</h2>
+    <form id="batchForm">
+      <div class="grid">
+        <label>Име<input name="title" required maxlength="120" placeholder="Топъл обяд, декември"></label>
+        <label>Стойност на ваучер, €<input name="amount" type="number" min="0.01" max="500" step="0.01" value="10" required></label>
+        <label>Брой ваучери<input name="count" type="number" min="1" max="200" value="20" required></label>
+        <label>Важи дни след взимане<input name="validDays" type="number" min="1" max="366" value="30" required></label>
+        <label>Взимане до (по избор)<input name="claimUntil" type="date"></label>
+        <label>Клас стоки (COICOP-2018)
+          <select name="goodsCode"><option value="11.1">11.1 Ресторанти и кетъринг</option><option value="01.1">01.1 Храни</option></select></label>
+      </div>
+      <p class="muted" style="margin:14px 0 4px">Къде се приема. Без отметки: при всеки приемател за хранене на възела.</p>
+      <div id="acceptors" class="row"></div>
+      <p style="margin:10px 0 0"><label style="color:var(--fg)"><input type="checkbox" name="divisible" checked>Може да се ползва на части</label></p>
+      <div class="row" style="margin-top:14px"><button type="submit" id="createBtn">Издай</button></div>
+    </form>
+  </section>
+
+  <section id="batches" class="card hidden">
+    <h2>Партиди</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Име</th><th class="n">Ваучер</th><th class="n">Издадени</th><th class="n">Взети</th><th class="n">Похарчено</th><th class="n">Остатък</th><th></th></tr></thead>
+      <tbody id="batchRows"></tbody>
+    </table></div>
+  </section>
+
+  <section id="detail" class="card hidden">
+    <div class="row" style="justify-content:space-between">
+      <h2 id="dTitle" style="margin:0"></h2>
+      <div class="row">
+        <button class="secondary" id="printBtn">Печат на QR</button>
+        <a class="btn secondary" id="csvBtn" href="#">CSV</a>
+        <button class="danger" id="revokeAllBtn">Анулирай невзетите</button>
+      </div>
+    </div>
+    <p class="muted" id="dTerms"></p>
+    <div class="grid" id="dStats" style="margin:12px 0"></div>
+    <p class="muted">За всеки ваучер виждаш само дали е взет. Колко и къде е похарчено се вижда само общо за партидата, за да не се проследяват получателите.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>№</th><th>Линк</th><th>Статус</th><th></th></tr></thead>
+      <tbody id="vRows"></tbody>
+    </table></div>
+  </section>
+
+  <div id="sheet"></div>
+
+  <p class="muted">Протокол: <a href="https://github.com/SolidarityLab/L-euro">L-euro spec v0.1</a> · <a href="/v0/docs">API</a> · <a href="/app/">Партида</a></p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const b64u = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+const unb64u = s => Uint8Array.from(atob(s.replace(/-/g,"+").replace(/_/g,"/") + "===".slice((s.length+3)%4)), c => c.charCodeAt(0));
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const eur = a => Number(a).toFixed(2).replace(".", ",") + " €";
+const LABEL = {issued:"свободен", claimed:"взет", revoked:"анулиран", expired:"изтекъл"};
+let me = null, current = null, acceptorNames = {};
+
+function show(id, on=true) { $(id).classList.toggle("hidden", !on); }
+function say(text, cls="") { $("msg").className = "card " + cls; $("msg").textContent = text; show("msg", !!text); }
+
+async function api(path, body, method) {
+  const r = await fetch(path, {method: method || (body ? "POST" : "GET"), credentials: "same-origin",
+    headers: body ? {"Content-Type":"application/json"} : {}, body: body ? JSON.stringify(body) : undefined});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { const e = new Error((j.detail && (j.detail.message || JSON.stringify(j.detail))) || r.statusText); e.status = r.status; throw e; }
+  return j;
+}
+
+async function signup() {
+  const name = $("signName").value.trim();
+  if (!name) { say("Въведи име на издателя.", "err"); return; }
+  try {
+    const s = await api("/v0/issuer/signup/start", {name});
+    const o = s.options;
+    const c = await navigator.credentials.create({publicKey: {...o, challenge: unb64u(o.challenge), user: {...o.user, id: unb64u(o.user.id)},
+      excludeCredentials: (o.excludeCredentials||[]).map(x => ({...x, id: unb64u(x.id)}))}});
+    await api("/v0/issuer/signup/finish", {session: s.session, credential: {id: c.id, rawId: b64u(c.rawId), type: c.type,
+      clientExtensionResults: {}, response: {clientDataJSON: b64u(c.response.clientDataJSON),
+      attestationObject: b64u(c.response.attestationObject), transports: c.response.getTransports ? c.response.getTransports() : []}}});
+    say(""); await start();
+  } catch (e) { say("Неуспешно създаване: " + e.message, "err"); }
+}
+
+async function login() {
+  try {
+    const s = await api("/v0/issuer/login/start", {});
+    const o = s.options;
+    const a = await navigator.credentials.get({publicKey: {...o, challenge: unb64u(o.challenge), allowCredentials: []}});
+    await api("/v0/issuer/login/finish", {session: s.session, credential: {id: a.id, rawId: b64u(a.rawId), type: a.type,
+      clientExtensionResults: {}, response: {clientDataJSON: b64u(a.response.clientDataJSON),
+      authenticatorData: b64u(a.response.authenticatorData), signature: b64u(a.response.signature),
+      userHandle: a.response.userHandle ? b64u(a.response.userHandle) : null}}});
+    say(""); await start();
+  } catch (e) { say("Входът не успя: " + e.message, "err"); }
+}
+
+async function logout() { await api("/v0/issuer/logout", {}); me = null; location.reload(); }
+
+async function loadAcceptors() {
+  const r = await api("/v0/issuer/acceptors");
+  acceptorNames = Object.fromEntries(r.acceptors.map(a => [a.id, a.name]));
+  $("acceptors").innerHTML = r.acceptors.map(a =>
+    `<label style="color:var(--fg)"><input type="checkbox" name="acceptor" value="${esc(a.id)}">${esc(a.name)}</label>`).join("") ||
+    '<span class="muted">Няма регистрирани приематели.</span>';
+}
+
+async function loadBatches() {
+  const r = await api("/v0/issuer/batches");
+  $("batchRows").innerHTML = r.batches.map(b => `<tr>
+    <td>${esc(b.title)}<div class="muted">${b.createdAt.slice(0,10)}</div></td>
+    <td class="n">${eur(b.amount)}</td><td class="n">${b.counts.total}</td>
+    <td class="n">${b.counts.claimed}</td><td class="n">${eur(b.totals.redeemed)}</td><td class="n">${eur(b.totals.outstanding)}</td>
+    <td><button class="link" data-batch="${esc(b.id)}">Отвори</button></td></tr>`).join("") ||
+    '<tr><td colspan="7" class="muted">Още няма партиди.</td></tr>';
+  document.querySelectorAll("[data-batch]").forEach(el => el.onclick = () => openBatch(el.dataset.batch));
+  show("batches");
+}
+
+async function openBatch(id) {
+  const b = await api("/v0/issuer/batches/" + encodeURIComponent(id) + "?qr=1");
+  current = b;
+  $("dTitle").textContent = b.title;
+  const days = (b.validUntil.match(/^P(\d+)D$/) || [])[1];
+  $("dTerms").textContent = [eur(b.amount) + " на ваучер", b.goodsClass.scheme + " " + b.goodsClass.code,
+    days ? `важи ${days} дни след взимане` : "", b.claimUntil ? "взимане до " + b.claimUntil.slice(0,10) : "",
+    b.acceptors.length ? "приема се в: " + b.acceptors.map(a => acceptorNames[a] || a).join(", ") : "всички приематели за хранене"]
+    .filter(Boolean).join(" · ");
+  const stat = (n, l) => `<div><div class="stat">${n}</div><div class="muted">${l}</div></div>`;
+  $("dStats").innerHTML = stat(b.counts.total, "издадени") + stat(b.counts.claimed, "взети") +
+    stat(b.counts.issued, "свободни") + stat(b.counts.revoked + b.counts.unclaimed_expired, "анулирани или изтекли") +
+    stat(eur(b.totals.issued), "номинал общо") + stat(eur(b.totals.redeemed), "похарчено") +
+    stat(eur(b.totals.outstanding), "остатък у получателите") + stat(b.counts.used_up, "изцяло изхарчени");
+  $("vRows").innerHTML = b.vouchers.map(v => `<tr>
+    <td>${v.seq}</td>
+    <td><code>${esc(v.link)}</code> <button class="link" data-copy="${esc(v.link)}">копирай</button></td>
+    <td><span class="pill ${v.status}">${LABEL[v.status] || v.status}</span>${v.claimedOn ? ` <span class="muted">${v.claimedOn}</span>` : ""}</td>
+    <td>${v.status === "issued" ? `<button class="link" data-revoke="${esc(v.code)}">анулирай</button>` : ""}</td></tr>`).join("");
+  document.querySelectorAll("[data-copy]").forEach(el => el.onclick = async () => {
+    try { await navigator.clipboard.writeText(el.dataset.copy); el.textContent = "копирано"; } catch { el.textContent = "копирай ръчно"; } });
+  document.querySelectorAll("[data-revoke]").forEach(el => el.onclick = () => revoke([el.dataset.revoke]));
+  $("csvBtn").href = "/v0/issuer/batches/" + encodeURIComponent(b.id) + "/csv";
+  $("revokeAllBtn").disabled = b.counts.issued === 0;
+  $("sheet").innerHTML = b.vouchers.filter(v => v.status === "issued").map(v => `<div class="ticket">
+    <div>${esc(me.name)}</div><div><strong>${esc(b.title)}</strong></div><div class="amt">${eur(b.amount)}</div>
+    ${v.qrSvg}<div>Насочи камерата на телефона към кода</div><div style="font-size:7pt">№ ${v.seq} · ${esc(v.link)}</div></div>`).join("");
+  show("detail");
+  $("detail").scrollIntoView({behavior: "smooth"});
+}
+
+async function revoke(codes) {
+  const what = codes ? "този ваучер" : "всички невзети ваучери от партидата";
+  if (!window.confirm("Да анулирам " + what + "? Взетите ваучери остават у получателите.")) return;
+  try {
+    const r = await api("/v0/issuer/batches/" + encodeURIComponent(current.id) + "/revoke", codes ? {codes} : {});
+    say("Анулирани: " + r.revoked.length + ".", "ok");
+    await openBatch(current.id); await loadBatches();
+  } catch (e) { say("Анулирането не успя: " + e.message, "err"); }
+}
+
+async function createBatch(ev) {
+  ev.preventDefault();
+  const f = new FormData($("batchForm"));
+  const body = {title: f.get("title"), amount: Number(f.get("amount")), count: parseInt(f.get("count"), 10),
+    validDays: parseInt(f.get("validDays"), 10), goodsCode: f.get("goodsCode"), divisible: f.get("divisible") === "on",
+    acceptors: f.getAll("acceptor")};
+  if (f.get("claimUntil")) body.claimUntil = f.get("claimUntil");
+  $("createBtn").disabled = true;
+  try {
+    const b = await api("/v0/issuer/batches", body);
+    say(`Издадени ${b.counts.total} ваучера по ${eur(b.amount)}.`, "ok");
+    await loadBatches(); await openBatch(b.id);
+  } catch (e) { say("Партидата не е издадена: " + e.message, "err"); }
+  $("createBtn").disabled = false;
+}
+
+async function start() {
+  if (!window.PublicKeyCredential) { say("Този браузър не поддържа пасключове.", "err"); return; }
+  try { me = await api("/v0/issuer/me"); }
+  catch (e) { me = null; show("login"); return; }
+  show("login", false); show("who"); $("whoName").textContent = me.name;
+  show("create");
+  await loadAcceptors(); await loadBatches();
+}
+
+$("signupBtn").onclick = signup;
+$("loginBtn").onclick = login;
+$("logoutBtn").onclick = logout;
+$("batchForm").onsubmit = createBatch;
+$("printBtn").onclick = () => window.print();
+$("revokeAllBtn").onclick = () => revoke(null);
+start();
+</script>
+</body>
+</html>

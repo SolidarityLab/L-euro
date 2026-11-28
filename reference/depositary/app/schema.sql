@@ -94,6 +94,48 @@ CREATE TABLE IF NOT EXISTS offer_versions (
   PRIMARY KEY (acceptor_id, offer_hash)
 );
 
+-- Issuers and vouchers as links (/v/<code>). A voucher is a one-time claim code
+-- that loads an entitlement into the account of whoever claims it with a passkey.
+CREATE TABLE IF NOT EXISTS issuers (
+  id          text PRIMARY KEY,
+  name        text NOT NULL,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS issuer_credentials (
+  id          text PRIMARY KEY,
+  issuer_id   text NOT NULL REFERENCES issuers(id),
+  public_key  bytea NOT NULL,
+  sign_count  bigint NOT NULL DEFAULT 0,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+-- Login sessions of issuers: only the SHA-256 of the cookie token is stored.
+CREATE TABLE IF NOT EXISTS issuer_sessions (
+  token_hash  text PRIMARY KEY,
+  issuer_id   text NOT NULL REFERENCES issuers(id),
+  expires_at  timestamptz NOT NULL
+);
+CREATE TABLE IF NOT EXISTS voucher_batches (
+  id          text PRIMARY KEY,
+  issuer_id   text NOT NULL REFERENCES issuers(id),
+  title       text NOT NULL,
+  template    jsonb NOT NULL,
+  nominal     numeric(14,2) NOT NULL,
+  unit        text NOT NULL,
+  claim_until timestamptz,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS vouchers (
+  code        text PRIMARY KEY,
+  batch_id    text NOT NULL REFERENCES voucher_batches(id),
+  seq         integer NOT NULL,
+  status      text NOT NULL CHECK (status IN ('issued','claimed','revoked')),
+  entitlement_id text REFERENCES entitlements(id),
+  claimed_at  timestamptz,
+  revoked_at  timestamptz,
+  UNIQUE (batch_id, seq)
+);
+CREATE INDEX IF NOT EXISTS vouchers_batch ON vouchers(batch_id);
+
 -- Short-lived WebAuthn ceremonies.
 CREATE TABLE IF NOT EXISTS sessions (
   id          text PRIMARY KEY,
