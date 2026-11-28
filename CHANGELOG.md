@@ -7,6 +7,14 @@
   hash-chained event log and channel A redemption with the evidence of §7.6,
   plus a demo till and holder web app. The specification and schemas are
   unchanged.
+- Vouchers as links: issuers create batches of vouchers in an issuer dashboard
+  (`/issuer/`); each voucher is a one-time link (`/v/<code>`) that loads the
+  voucher into the holder's account with a passkey. The depositary gains an
+  offer-version registry with availability, for supplier systems that keep
+  their own catalogues, and a request relay for short QR links. Batches can
+  be vouchers (EUR), coupons (portions) or tickets (one use in a time
+  window); issuers get a print file, a links CSV and an accounting report
+  with redemptions per acceptor; the demo till shows its daily report.
 
 ## v0.1.1-draft — 2026-11-27
 

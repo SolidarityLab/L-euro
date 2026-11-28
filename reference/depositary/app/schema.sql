@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS entitlements (
   created_at  timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS entitlements_account ON entitlements(account_ref);
+-- Start of validity when it is a fixed time (tickets, time windows); NULL = from loading.
+ALTER TABLE entitlements ADD COLUMN IF NOT EXISTS valid_from timestamptz;
 
 -- Append-only event log; per account a hash chain (spec 6.1).
 CREATE TABLE IF NOT EXISTS events (
@@ -68,13 +70,73 @@ CREATE TABLE IF NOT EXISTS redemptions (
   created_at  timestamptz NOT NULL DEFAULT now()
 );
 
--- Demo only: requests of the demo till, so that its QR code can carry a short
--- reference instead of the whole signed request.
-CREATE TABLE IF NOT EXISTS demo_requests (
+-- Signed redemption requests relayed for a short QR reference (/app/#q=<nonce>).
+DROP TABLE IF EXISTS demo_requests;
+CREATE TABLE IF NOT EXISTS relayed_requests (
   nonce       text PRIMARY KEY,
+  acceptor_id text NOT NULL REFERENCES acceptors(id),
   request     jsonb NOT NULL,
   expires_at  timestamptz NOT NULL
 );
+
+-- Registry of offer-version hashes (supplier interface draft v0.4, section 6).
+-- Only the hash, the reference and the promised availability: never the offer text.
+ALTER TABLE acceptors ADD COLUMN IF NOT EXISTS registered_offers_only boolean NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS offer_versions (
+  acceptor_id text NOT NULL REFERENCES acceptors(id),
+  offer_hash  text NOT NULL,
+  offer       text NOT NULL,
+  version     text NOT NULL,
+  valid_from  timestamptz,
+  valid_until timestamptz,
+  available   integer CHECK (available >= 0),
+  record      jsonb NOT NULL,
+  signature   text NOT NULL,
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (acceptor_id, offer_hash)
+);
+
+-- Issuers and vouchers as links (/v/<code>). A voucher is a one-time claim code
+-- that loads an entitlement into the account of whoever claims it with a passkey.
+CREATE TABLE IF NOT EXISTS issuers (
+  id          text PRIMARY KEY,
+  name        text NOT NULL,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS issuer_credentials (
+  id          text PRIMARY KEY,
+  issuer_id   text NOT NULL REFERENCES issuers(id),
+  public_key  bytea NOT NULL,
+  sign_count  bigint NOT NULL DEFAULT 0,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+-- Login sessions of issuers: only the SHA-256 of the cookie token is stored.
+CREATE TABLE IF NOT EXISTS issuer_sessions (
+  token_hash  text PRIMARY KEY,
+  issuer_id   text NOT NULL REFERENCES issuers(id),
+  expires_at  timestamptz NOT NULL
+);
+CREATE TABLE IF NOT EXISTS voucher_batches (
+  id          text PRIMARY KEY,
+  issuer_id   text NOT NULL REFERENCES issuers(id),
+  title       text NOT NULL,
+  template    jsonb NOT NULL,
+  nominal     numeric(14,2) NOT NULL,
+  unit        text NOT NULL,
+  claim_until timestamptz,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS vouchers (
+  code        text PRIMARY KEY,
+  batch_id    text NOT NULL REFERENCES voucher_batches(id),
+  seq         integer NOT NULL,
+  status      text NOT NULL CHECK (status IN ('issued','claimed','revoked')),
+  entitlement_id text REFERENCES entitlements(id),
+  claimed_at  timestamptz,
+  revoked_at  timestamptz,
+  UNIQUE (batch_id, seq)
+);
+CREATE INDEX IF NOT EXISTS vouchers_batch ON vouchers(batch_id);
 
 -- Short-lived WebAuthn ceremonies.
 CREATE TABLE IF NOT EXISTS sessions (
