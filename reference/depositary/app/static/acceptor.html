@@ -42,17 +42,28 @@
     <p class="muted"><a id="pLink" href="#" target="_blank" rel="noopener">Отвори на това устройство</a></p>
   </section>
 
+  <section class="card">
+    <p class="muted">Отчет на касата за днес (по оферти, без притежатели)</p>
+    <div id="report"></div>
+  </section>
+
   <p class="muted">Касата научава само, че плащането е потвърдено, не и наличността или самоличността на притежателя.</p>
 </main>
 <script>
 const $ = id => document.getElementById(id);
 let timer = null;
-const fmt = a => Number(a).toFixed(2) + " €";
+const fmt = (a, u) => u === "count" ? a + " бр." : Number(a).toFixed(2).replace(".", ",") + " €";
+
+async function loadReport() {
+  const r = await (await fetch("/v0/demo/acceptor/report")).json().catch(() => ({items: []}));
+  $("report").innerHTML = r.items.map(i => `<div class="item"><span>${i.offer}</span><span>${i.redemptions} × · ${fmt(i.amount, i.unit)}</span></div>`).join("")
+    || '<p class="muted">Още няма осребрявания днес.</p>';
+}
 
 async function loadMenu() {
   const m = await (await fetch("/v0/demo/menu")).json();
   $("menu").innerHTML = m.items.map(i =>
-    `<div class="item"><span>${i.text}<br><span class="muted">${fmt(i.amount)}</span></span><button data-ref="${i.ref}">Заявка</button></div>`).join("");
+    `<div class="item"><span>${i.text}<br><span class="muted">${fmt(i.amount, i.unit)}</span></span><button data-ref="${i.ref}">Заявка</button></div>`).join("");
   $("menu").querySelectorAll("button").forEach(b => b.onclick = () => createRequest(b.dataset.ref));
 }
 
@@ -60,7 +71,7 @@ async function createRequest(ref) {
   clearInterval(timer);
   const r = await (await fetch("/v0/demo/request", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ref})})).json();
   $("pText").textContent = r.request.offer.text;
-  $("pAmount").textContent = fmt(r.request.amount);
+  $("pAmount").textContent = fmt(r.request.amount, r.request.unit);
   $("pQr").innerHTML = r.qrSvg;
   $("pLink").href = r.url;
   $("pState").className = "muted"; $("pState").textContent = "Чакам потвърждение…";
@@ -74,7 +85,8 @@ async function createRequest(ref) {
     const s = await (await fetch("/v0/redeem/status/" + encodeURIComponent(r.request.nonce))).json().catch(() => ({}));
     if (s.redeemed) {
       clearInterval(timer);
-      $("pState").className = "ok"; $("pState").textContent = "Платено ✓ " + fmt(s.result.amount);
+      $("pState").className = "ok"; $("pState").textContent = "Платено ✓ " + fmt(s.result.amount, s.result.unit);
+      loadReport();
       $("pQr").style.opacity = .25;
     } else if (left === 0) {
       clearInterval(timer);
@@ -83,7 +95,7 @@ async function createRequest(ref) {
     }
   }, 2000);
 }
-loadMenu();
+loadMenu(); loadReport();
 </script>
 </body>
 </html>

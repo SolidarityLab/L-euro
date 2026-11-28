@@ -71,17 +71,26 @@
     <h2>Нова партида ваучери</h2>
     <form id="batchForm">
       <div class="grid">
+        <label>Вид
+          <select name="kind" id="kind">
+            <option value="amount">Ваучер за сума в евро</option>
+            <option value="coupon">Талон за брой порции</option>
+            <option value="ticket">Билет: едно ползване в часови прозорец</option>
+          </select></label>
         <label>Име<input name="title" required maxlength="120" placeholder="Топъл обяд, декември"></label>
-        <label>Стойност на ваучер, €<input name="amount" type="number" min="0.01" max="500" step="0.01" value="10" required></label>
+        <label data-kind="amount">Стойност на ваучер, €<input name="amount" type="number" min="0.01" max="500" step="0.01" value="10"></label>
+        <label data-kind="coupon">Порции на талон<input name="portions" type="number" min="1" max="60" value="5"></label>
         <label>Брой ваучери<input name="count" type="number" min="1" max="200" value="20" required></label>
-        <label>Важи дни след взимане<input name="validDays" type="number" min="1" max="366" value="30" required></label>
+        <label data-kind="amount coupon">Важи дни след взимане<input name="validDays" type="number" min="1" max="366" value="30"></label>
+        <label data-kind="ticket">Важи от<input name="validFrom" type="datetime-local"></label>
+        <label data-kind="ticket">Важи до<input name="validTo" type="datetime-local"></label>
         <label>Взимане до (по избор)<input name="claimUntil" type="date"></label>
         <label>Клас стоки (COICOP-2018)
           <select name="goodsCode"><option value="11.1">11.1 Ресторанти и кетъринг</option><option value="01.1">01.1 Храни</option></select></label>
       </div>
       <p class="muted" style="margin:14px 0 4px">Къде се приема. Без отметки: при всеки приемател за хранене на възела.</p>
       <div id="acceptors" class="row"></div>
-      <p style="margin:10px 0 0"><label style="color:var(--fg)"><input type="checkbox" name="divisible" checked>Може да се ползва на части</label></p>
+      <p style="margin:10px 0 0" data-kind="amount"><label style="color:var(--fg)"><input type="checkbox" name="divisible" checked>Може да се ползва на части</label></p>
       <div class="row" style="margin-top:14px"><button type="submit" id="createBtn">Издай</button></div>
     </form>
   </section>
@@ -98,14 +107,20 @@
     <div class="row" style="justify-content:space-between">
       <h2 id="dTitle" style="margin:0"></h2>
       <div class="row">
-        <button class="secondary" id="printBtn">Печат на QR</button>
-        <a class="btn secondary" id="csvBtn" href="#">CSV</a>
+        <button class="secondary" id="printBtn">Файл за печат (PDF)</button>
+        <a class="btn secondary" id="csvBtn" href="#">CSV линкове</a>
+        <a class="btn secondary" id="reportBtn" href="#">Отчет CSV</a>
         <button class="danger" id="revokeAllBtn">Анулирай невзетите</button>
       </div>
     </div>
     <p class="muted" id="dTerms"></p>
     <div class="grid" id="dStats" style="margin:12px 0"></div>
-    <p class="muted">За всеки ваучер виждаш само дали е взет. Колко и къде е похарчено се вижда само общо за партидата, за да не се проследяват получателите.</p>
+    <h2 style="margin-top:8px">Осребрено по каси</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Приемател (каса)</th><th class="n">Осребрявания</th><th class="n">Сума</th><th>Период</th></tr></thead>
+      <tbody id="accRows"></tbody>
+    </table></div>
+    <p class="muted" style="margin-top:16px">За всеки ваучер виждаш само дали е взет. Колко и къде е похарчено се вижда само общо за партидата, за да не се проследяват получателите.</p>
     <div class="table-wrap"><table>
       <thead><tr><th>№</th><th>Линк</th><th>Статус</th><th></th></tr></thead>
       <tbody id="vRows"></tbody>
@@ -122,6 +137,9 @@ const b64u = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\
 const unb64u = s => Uint8Array.from(atob(s.replace(/-/g,"+").replace(/_/g,"/") + "===".slice((s.length+3)%4)), c => c.charCodeAt(0));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const eur = a => Number(a).toFixed(2).replace(".", ",") + " €";
+const qty = (a, u) => u === "EUR" ? eur(a) : a + " бр.";
+const when = s => new Date(s).toLocaleString("bg-BG", {dateStyle: "short", timeStyle: "short"});
+const KIND = {amount: "ваучер", coupon: "талон", ticket: "билет"};
 const LABEL = {issued:"свободен", claimed:"взет", revoked:"анулиран", expired:"изтекъл"};
 let me = null, current = null, acceptorNames = {};
 
@@ -178,8 +196,8 @@ async function loadBatches() {
   const r = await api("/v0/issuer/batches");
   $("batchRows").innerHTML = r.batches.map(b => `<tr>
     <td>${esc(b.title)}<div class="muted">${b.createdAt.slice(0,10)}</div></td>
-    <td class="n">${eur(b.amount)}</td><td class="n">${b.counts.total}</td>
-    <td class="n">${b.counts.claimed}</td><td class="n">${eur(b.totals.redeemed)}</td><td class="n">${eur(b.totals.outstanding)}</td>
+    <td class="n">${qty(b.amount, b.unit)}<div class="muted">${KIND[b.kind]}</div></td><td class="n">${b.counts.total}</td>
+    <td class="n">${b.counts.claimed}</td><td class="n">${qty(b.totals.redeemed, b.unit)}</td><td class="n">${qty(b.totals.outstanding, b.unit)}</td>
     <td><button class="link" data-batch="${esc(b.id)}">Отвори</button></td></tr>`).join("") ||
     '<tr><td colspan="7" class="muted">Още няма партиди.</td></tr>';
   document.querySelectorAll("[data-batch]").forEach(el => el.onclick = () => openBatch(el.dataset.batch));
@@ -191,15 +209,19 @@ async function openBatch(id) {
   current = b;
   $("dTitle").textContent = b.title;
   const days = (b.validUntil.match(/^P(\d+)D$/) || [])[1];
-  $("dTerms").textContent = [eur(b.amount) + " на ваучер", b.goodsClass.scheme + " " + b.goodsClass.code,
-    days ? `важи ${days} дни след взимане` : "", b.claimUntil ? "взимане до " + b.claimUntil.slice(0,10) : "",
+  $("dTerms").textContent = [KIND[b.kind] + " · " + qty(b.amount, b.unit), b.goodsClass.scheme + " " + b.goodsClass.code,
+    days ? `важи ${days} дни след взимане` : "", b.validFrom !== "load" ? "важи от " + when(b.validFrom) : "",
+    !days ? "важи до " + when(b.validUntil) : "", b.claimUntil ? "взимане до " + when(b.claimUntil) : "",
     b.acceptors.length ? "приема се в: " + b.acceptors.map(a => acceptorNames[a] || a).join(", ") : "всички приематели за хранене"]
     .filter(Boolean).join(" · ");
   const stat = (n, l) => `<div><div class="stat">${n}</div><div class="muted">${l}</div></div>`;
   $("dStats").innerHTML = stat(b.counts.total, "издадени") + stat(b.counts.claimed, "взети") +
     stat(b.counts.issued, "свободни") + stat(b.counts.revoked + b.counts.unclaimed_expired, "анулирани или изтекли") +
-    stat(eur(b.totals.issued), "номинал общо") + stat(eur(b.totals.redeemed), "похарчено") +
-    stat(eur(b.totals.outstanding), "остатък у получателите") + stat(b.counts.used_up, "изцяло изхарчени");
+    stat(qty(b.totals.issued, b.unit), "номинал общо") + stat(qty(b.totals.redeemed, b.unit), "осребрено") +
+    stat(qty(b.totals.outstanding, b.unit), "остатък у получателите") + stat(b.counts.used_up, "изцяло изхарчени");
+  $("accRows").innerHTML = b.byAcceptor.map(a => `<tr><td>${esc(a.name)}</td><td class="n">${a.redemptions}</td>
+    <td class="n">${qty(a.amount, b.unit)}</td><td class="muted">${when(a.first)} – ${when(a.last)}</td></tr>`).join("") ||
+    '<tr><td colspan="4" class="muted">Още няма осребрявания.</td></tr>';
   $("vRows").innerHTML = b.vouchers.map(v => `<tr>
     <td>${v.seq}</td>
     <td><code>${esc(v.link)}</code> <button class="link" data-copy="${esc(v.link)}">копирай</button></td>
@@ -209,9 +231,11 @@ async function openBatch(id) {
     try { await navigator.clipboard.writeText(el.dataset.copy); el.textContent = "копирано"; } catch { el.textContent = "копирай ръчно"; } });
   document.querySelectorAll("[data-revoke]").forEach(el => el.onclick = () => revoke([el.dataset.revoke]));
   $("csvBtn").href = "/v0/issuer/batches/" + encodeURIComponent(b.id) + "/csv";
+  $("reportBtn").href = "/v0/issuer/batches/" + encodeURIComponent(b.id) + "/report.csv";
   $("revokeAllBtn").disabled = b.counts.issued === 0;
   $("sheet").innerHTML = b.vouchers.filter(v => v.status === "issued").map(v => `<div class="ticket">
-    <div>${esc(me.name)}</div><div><strong>${esc(b.title)}</strong></div><div class="amt">${eur(b.amount)}</div>
+    <div>${esc(me.name)}</div><div><strong>${esc(b.title)}</strong></div><div class="amt">${qty(b.amount, b.unit)}</div>
+    ${b.kind === "ticket" ? `<div>${when(b.validFrom)} – ${when(b.validUntil)}</div>` : ""}
     ${v.qrSvg}<div>Насочи камерата на телефона към кода</div><div style="font-size:7pt">№ ${v.seq} · ${esc(v.link)}</div></div>`).join("");
   show("detail");
   $("detail").scrollIntoView({behavior: "smooth"});
@@ -227,17 +251,40 @@ async function revoke(codes) {
   } catch (e) { say("Анулирането не успя: " + e.message, "err"); }
 }
 
+function kindChanged() {
+  const k = $("kind").value;
+  document.querySelectorAll("[data-kind]").forEach(el => el.classList.toggle("hidden", !el.dataset.kind.split(" ").includes(k)));
+}
+
+function printFile() {
+  // Opens the QR sheet on its own page; the browser's print dialog saves it as a PDF file.
+  const w = window.open("", "_blank");
+  if (!w) { window.print(); return; }
+  w.document.write(`<!doctype html><html lang="bg"><head><meta charset="utf-8"><title>${esc(current.title)} · QR</title>
+    <style>body{font:10pt system-ui,sans-serif;margin:10mm} .g{display:grid;grid-template-columns:repeat(3,1fr);gap:6mm}
+    .ticket{border:1px dashed #999;border-radius:3mm;padding:4mm;text-align:center;break-inside:avoid}
+    .ticket svg{width:38mm;height:38mm} .amt{font-size:16pt;font-weight:700} @page{size:A4;margin:8mm}</style></head>
+    <body><div class="g">${$("sheet").innerHTML}</div><script>onload=()=>print()<\/script></body></html>`);
+  w.document.close();
+}
+
 async function createBatch(ev) {
   ev.preventDefault();
   const f = new FormData($("batchForm"));
-  const body = {title: f.get("title"), amount: Number(f.get("amount")), count: parseInt(f.get("count"), 10),
-    validDays: parseInt(f.get("validDays"), 10), goodsCode: f.get("goodsCode"), divisible: f.get("divisible") === "on",
-    acceptors: f.getAll("acceptor")};
+  const kind = f.get("kind");
+  const body = {kind, title: f.get("title"), count: parseInt(f.get("count"), 10),
+    goodsCode: f.get("goodsCode"), acceptors: f.getAll("acceptor")};
+  if (kind === "amount") { body.amount = Number(f.get("amount")); body.divisible = f.get("divisible") === "on"; }
+  if (kind === "coupon") body.portions = parseInt(f.get("portions"), 10);
+  if (kind === "ticket") {
+    if (!f.get("validFrom") || !f.get("validTo")) { say("Билетът има нужда от начало и край.", "err"); return; }
+    body.validFrom = new Date(f.get("validFrom")).toISOString(); body.validTo = new Date(f.get("validTo")).toISOString();
+  } else body.validDays = parseInt(f.get("validDays"), 10);
   if (f.get("claimUntil")) body.claimUntil = f.get("claimUntil");
   $("createBtn").disabled = true;
   try {
     const b = await api("/v0/issuer/batches", body);
-    say(`Издадени ${b.counts.total} ваучера по ${eur(b.amount)}.`, "ok");
+    say(`Издадени ${b.counts.total} бр. ${KIND[b.kind]} по ${qty(b.amount, b.unit)}.`, "ok");
     await loadBatches(); await openBatch(b.id);
   } catch (e) { say("Партидата не е издадена: " + e.message, "err"); }
   $("createBtn").disabled = false;
@@ -256,7 +303,8 @@ $("signupBtn").onclick = signup;
 $("loginBtn").onclick = login;
 $("logoutBtn").onclick = logout;
 $("batchForm").onsubmit = createBatch;
-$("printBtn").onclick = () => window.print();
+$("printBtn").onclick = printFile;
+$("kind").onchange = kindChanged; kindChanged();
 $("revokeAllBtn").onclick = () => revoke(null);
 start();
 </script>

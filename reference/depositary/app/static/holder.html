@@ -76,7 +76,8 @@ const $ = id => document.getElementById(id);
 const KEY = "leuro.account";
 const b64u = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
 const unb64u = s => Uint8Array.from(atob(s.replace(/-/g,"+").replace(/_/g,"/") + "===".slice((s.length+3)%4)), c => c.charCodeAt(0));
-const fmt = (a,u) => u === "EUR" ? Number(a).toFixed(2) + " €" : a + " " + u;
+const fmt = (a,u) => u === "EUR" ? Number(a).toFixed(2).replace(".", ",") + " €" : u === "count" ? a + " бр." : a + " " + u;
+const when = s => new Date(s).toLocaleString("bg-BG", {dateStyle: "short", timeStyle: "short"});
 const getAcct = () => { try { return localStorage.getItem(KEY); } catch { return null; } };
 const setAcct = v => { try { localStorage.setItem(KEY, v); } catch {} };
 
@@ -118,7 +119,7 @@ async function enrol(voucher) {
 async function loadAccount(acct) {
   const a = await api("/v0/accounts/" + encodeURIComponent(acct));
   $("ents").innerHTML = a.entitlements.map(e =>
-    `<div class="big">${fmt(e.balance, e.unit)}</div><div class="muted">${e.form} · ${e.goodsClass.scheme} ${e.goodsClass.code} · валиден до ${e.validUntil.slice(0,10)}${e.status !== "loaded" ? " · " + e.status : ""}</div>`).join("") || "<p>Няма права.</p>";
+    `<div class="big">${fmt(e.balance, e.unit)}</div><div class="muted">${e.form} · ${e.goodsClass.scheme} ${e.goodsClass.code} ${e.validFrom && e.validFrom !== "load" ? " · от " + when(e.validFrom) : ""} · до ${when(e.validUntil)}${e.status !== "loaded" ? " · " + e.status : ""}</div>`).join("") || "<p>Няма права.</p>";
   $("events").innerHTML = a.events.slice().reverse().map(e =>
     `<li><span>${e.seq}. ${e.type}${e.evidence ? " · " + (e.actor.split(":").pop()) : ""}</span><span>${e.amount !== undefined ? fmt(e.amount, e.unit) : ""}</span></li>`).join("");
   const v = await api("/v0/accounts/" + encodeURIComponent(acct) + "/verify");
@@ -144,7 +145,8 @@ async function showVoucher(code, acct) {
   $("vTitle").textContent = v.title;
   $("vAmount").textContent = fmt(v.amount, v.unit);
   const days = (v.validUntil.match(/^P(\d+)D$/) || [])[1];
-  $("vTerms").textContent = [days ? `Важи ${days} дни след взимане` : "", v.claimUntil ? "Вземи до " + v.claimUntil.slice(0,10) : "",
+  $("vTerms").textContent = [days ? `Важи ${days} дни след взимане` : "",
+    v.validFrom !== "load" ? "Важи от " + when(v.validFrom) : "", !days ? "до " + when(v.validUntil) : "", v.claimUntil ? "Вземи до " + when(v.claimUntil) : "",
     v.acceptors.length ? "Приема се в: " + v.acceptors.join(", ") : ""].filter(Boolean).join(" · ");
   $("claimBtn").textContent = acct ? "Вземи ваучера с пасключ" : "Създай партида и вземи ваучера";
   $("claimBtn").classList.toggle("hidden", v.status !== "issued");
@@ -194,7 +196,7 @@ async function confirmRedeem() {
     const a = await navigator.credentials.get({publicKey: requestOptions(pending.options)});
     const r = await api("/v0/redeem/finish", {session: pending.session, credential: assertion(a)});
     show("confirm", false);
-    say(`Платено: ${fmt(r.result.amount, r.result.unit)}` + (r.result.balanceAfter !== undefined ? `. Остават ${fmt(r.result.balanceAfter, r.result.unit)}.` : "."), "ok");
+    say(`Платено: ${fmt(r.result.amount, r.result.unit)}` + (r.result.balanceAfter !== undefined ? ` · остават ${fmt(r.result.balanceAfter, r.result.unit)}` : ""), "ok");
     history.replaceState(null, "", "/app/");
     await loadAccount(getAcct());
   } catch (e) { say("Плащането не е потвърдено: " + e.message, "err"); }

@@ -55,9 +55,10 @@ CEREMONY = timedelta(seconds=180)
 DEMO_ACCEPTOR = "urn:l-euro:demo:acceptor:canteen"
 DEMO_GOODS = {"scheme": "COICOP-2018", "code": "11.1"}
 DEMO_MENU = [
-    {"ref": "demo-lunch-1", "version": "1", "text": "Обедно меню 1: супа и основно", "amount": 5.2},
-    {"ref": "demo-lunch-2", "version": "1", "text": "Обедно меню 2: вегетарианско", "amount": 4.8},
-    {"ref": "demo-soup", "version": "1", "text": "Супа на деня", "amount": 2.0},
+    {"ref": "demo-lunch-1", "version": "1", "text": "Обедно меню 1: супа и основно", "amount": 5.2, "unit": "EUR"},
+    {"ref": "demo-lunch-2", "version": "1", "text": "Обедно меню 2: вегетарианско", "amount": 4.8, "unit": "EUR"},
+    {"ref": "demo-soup", "version": "1", "text": "Супа на деня", "amount": 2.0, "unit": "EUR"},
+    {"ref": "demo-coupon-lunch", "version": "1", "text": "Обяд срещу талон или билет", "amount": 1, "unit": "count"},
 ]
 
 
@@ -160,12 +161,14 @@ def issue_and_load(cur, account: str, ent: dict, actor: str) -> dict:
     ent.setdefault("id", new_id("urn:l-euro:entitlement:"))
     ent.setdefault("balance", ent.get("nominal"))
     ENTITLEMENT_SCHEMA.validate(ent)
-    until = valid_until(ent["validUntil"], t)
+    start = parse_time(ent["validFrom"]) if ent.get("validFrom", "load") != "load" else None
+    until = valid_until(ent["validUntil"], max(start or t, t))
     cur.execute(
         """INSERT INTO entitlements (id, account_ref, doc, form, unit, balance, divisible,
-           goods_scheme, goods_code, valid_until, status) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+           goods_scheme, goods_code, valid_from, valid_until, status)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
         (ent["id"], account, Jsonb(ent), ent["form"], ent["unit"], Decimal(str(ent["balance"])),
-         ent["divisible"], ent["goodsClass"]["scheme"], ent["goodsClass"]["code"], until, "loaded"))
+         ent["divisible"], ent["goodsClass"]["scheme"], ent["goodsClass"]["code"], start, until, "loaded"))
     append_event(cur, account, "issue", ent["id"], actor, amount=num(ent["nominal"]), unit=ent["unit"])
     append_event(cur, account, "load", ent["id"], actor, amount=num(ent["balance"]), unit=ent["unit"],
                  balanceAfter=num(ent["balance"]))
@@ -323,13 +326,15 @@ def get_account(ref: str):
     with db() as conn:
         if not conn.execute("SELECT 1 FROM accounts WHERE ref=%s", (ref,)).fetchone():
             fail(404, "not_found", "unknown account")
-        ents = conn.execute("SELECT doc, balance, status, valid_until FROM entitlements WHERE account_ref=%s "
+        ents = conn.execute("SELECT doc, balance, status, valid_from, valid_until FROM entitlements WHERE account_ref=%s "
                             "ORDER BY created_at", (ref,)).fetchall()
         evs = conn.execute("SELECT doc, hash FROM events WHERE account_ref=%s ORDER BY seq", (ref,)).fetchall()
     return {
         "account": ref,
         "entitlements": [{**e["doc"], "balance": num(e["balance"]), "status": e["status"],
-                          "validUntil": iso(e["valid_until"])} for e in ents],
+                          "validUntil": iso(e["valid_until"]),
+                          "validFrom": iso(e["valid_from"]) if e["valid_from"] else e["doc"].get("validFrom", "load")}
+                         for e in ents],
         "events": [{**e["doc"], "hash": e["hash"]} for e in evs],
     }
 
@@ -378,7 +383,8 @@ def public_result(result: dict) -> dict:
 def find_entitlement(conn, account: str, req: dict):
     rows = conn.execute(
         "SELECT * FROM entitlements WHERE account_ref=%s AND status='loaded' AND unit=%s AND goods_scheme=%s "
-        "AND (valid_until IS NULL OR valid_until > now()) AND balance >= %s ORDER BY valid_until NULLS LAST",
+        "AND (valid_until IS NULL OR valid_until > now()) AND (valid_from IS NULL OR valid_from <= now()) "
+        "AND balance >= %s ORDER BY valid_until NULLS LAST",
         (account, req["unit"], req["goodsClass"]["scheme"], Decimal(str(req["amount"])))).fetchall()
     for r in rows:
         allowed = (r["doc"].get("acceptanceNetwork") or {}).get("acceptors")
@@ -605,7 +611,7 @@ def redeem_status(nonce: str):
 
 def demo_offer(item: dict) -> dict:
     canonical = {"ref": item["ref"], "version": item["version"], "text": item["text"],
-                 "amount": item["amount"], "unit": "EUR", "goodsClass": DEMO_GOODS}
+                 "amount": item["amount"], "unit": item["unit"], "goodsClass": DEMO_GOODS}
     return {**canonical, "offerHash": crypto.hash_obj(canonical)}
 
 
@@ -632,7 +638,7 @@ def demo_request(body: dict):
     t = now()
     req = {"v": "0.1", "acceptor": DEMO_ACCEPTOR,
            "offer": {"ref": o["ref"], "version": o["version"], "offerHash": o["offerHash"], "text": o["text"]},
-           "amount": o["amount"], "unit": "EUR", "goodsClass": DEMO_GOODS,
+           "amount": o["amount"], "unit": o["unit"], "goodsClass": DEMO_GOODS,
            "nonce": crypto.b64u(secrets.token_bytes(16)), "issuedAt": iso(t), "expiresAt": iso(t + timedelta(seconds=120))}
     req["acceptorSignature"] = crypto.sign_detached(priv, k["kid"], req)
     with db() as conn:
@@ -643,6 +649,23 @@ def demo_request(body: dict):
     full_url = f"{ORIGIN}/app/#r={crypto.b64u(json.dumps(req, separators=(',', ':'), ensure_ascii=False).encode())}"
     svg = segno.make(url, error="m").svg_inline(scale=6, border=3, omitsize=True)
     return {"request": req, "url": url, "fullUrl": full_url, "qrSvg": svg}
+
+
+@app.get("/v0/demo/acceptor/report")
+def demo_acceptor_report():
+    """Demo till: today's redemptions at the demo acceptor, per offer. A real acceptor's
+    system would fetch this for its own key only; it never names holders."""
+    if not DEMO:
+        fail(404, "not_found", "demo disabled")
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT result->>'offer' AS offer, result->>'unit' AS unit, count(*) AS n, "
+            "sum((result->>'amount')::numeric) AS amount FROM redemptions "
+            "WHERE acceptor_id=%s AND created_at >= date_trunc('day', now()) GROUP BY 1, 2 ORDER BY 1",
+            (DEMO_ACCEPTOR,)).fetchall()
+    return {"acceptor": DEMO_ACCEPTOR, "since": iso(now().replace(hour=0, minute=0, second=0)),
+            "items": [{"offer": r["offer"], "unit": r["unit"], "redemptions": r["n"], "amount": num(r["amount"])}
+                      for r in rows]}
 
 
 @app.get("/v0/demo/request/{nonce}")
@@ -711,7 +734,8 @@ def voucher_preview(code: str):
         names = [r["name"] for r in conn.execute("SELECT name FROM acceptors WHERE id = ANY(%s) ORDER BY name",
                                                  (ids,)).fetchall()] if ids else []
     return {"code": code, "title": v["title"], "issuer": v["issuer"], "amount": num(t["nominal"]),
-            "unit": t["unit"], "goodsClass": t["goodsClass"], "validUntil": t["validUntil"],
+            "unit": t["unit"], "form": t["form"], "goodsClass": t["goodsClass"],
+            "validFrom": t["validFrom"], "validUntil": t["validUntil"],
             "claimUntil": iso(v["claim_until"]) if v["claim_until"] else None,
             "acceptors": names, "status": voucher_state(v)}
 
@@ -893,23 +917,52 @@ def issuer_acceptors(leuro_issuer: str | None = Cookie(None)):
     return {"acceptors": rows}
 
 
-def batch_template(issuer: dict, batch_id: str, body: dict) -> tuple[dict, datetime | None]:
-    title = str(body.get("title") or "").strip()[:120]
+KINDS = {"amount": "voucher", "coupon": "coupon", "ticket": "ticket"}
+
+
+def opt_time(body: dict, key: str) -> datetime | None:
+    if not body.get(key):
+        return None
     try:
-        amount = Decimal(str(body.get("amount"))).quantize(Decimal("0.01"))
-    except Exception:
-        fail(422, "schema", "amount must be a number")
+        return parse_time(str(body[key]))
+    except ValueError:
+        fail(422, "schema", f"{key} must be an ISO 8601 date-time")
+
+
+def batch_template(issuer: dict, batch_id: str, body: dict) -> tuple[dict, datetime | None]:
+    """Entitlement template of a batch. Kinds (spec 3.2): amount = voucher in EUR,
+    coupon = N portions (count), ticket = one entry in a fixed time window (count 1)."""
+    title = str(body.get("title") or "").strip()[:120]
+    kind = body.get("kind", "amount")
+    if kind not in KINDS:
+        fail(422, "schema", "kind must be amount, coupon or ticket")
     days, count = body.get("validDays", 30), body.get("count")
     code = str(body.get("goodsCode") or DEMO_GOODS["code"])
     acceptors = body.get("acceptors") or []
+    start, end = opt_time(body, "validFrom"), opt_time(body, "validTo")
     if not title:
         fail(422, "schema", "title is required")
-    if not (Decimal("0.01") <= amount <= Decimal("500")):
-        fail(422, "schema", "amount must be between 0.01 and 500")
+    if kind == "amount":
+        try:
+            amount = Decimal(str(body.get("amount"))).quantize(Decimal("0.01"))
+        except Exception:
+            fail(422, "schema", "amount must be a number")
+        if not (Decimal("0.01") <= amount <= Decimal("500")):
+            fail(422, "schema", "amount must be between 0.01 and 500")
+        unit, divisible = "EUR", bool(body.get("divisible", True))
+    else:
+        amount = body.get("portions", 1) if kind == "coupon" else 1
+        if not isinstance(amount, int) or not 1 <= amount <= 60:
+            fail(422, "schema", "portions must be between 1 and 60")
+        unit, divisible = "count", False
+        if kind == "ticket" and not (start and end):
+            fail(422, "schema", "a ticket needs validFrom and validTo")
     if not isinstance(count, int) or not 1 <= count <= MAX_BATCH:
         fail(422, "schema", f"count must be between 1 and {MAX_BATCH}")
-    if not isinstance(days, int) or not 1 <= days <= 366:
+    if not end and (not isinstance(days, int) or not 1 <= days <= 366):
         fail(422, "schema", "validDays must be between 1 and 366")
+    if end and (end <= now() or (start and end <= start)):
+        fail(422, "schema", "validTo must be in the future and after validFrom")
     if not re.fullmatch(r"\d{2}(\.\d{1,2}){0,3}", code):
         fail(422, "schema", "goodsCode must be a COICOP-2018 code such as 11.1")
     if not isinstance(acceptors, list) or not all(isinstance(a, str) for a in acceptors):
@@ -923,13 +976,16 @@ def batch_template(issuer: dict, batch_id: str, body: dict) -> tuple[dict, datet
             fail(422, "schema", "claimUntil must be a date YYYY-MM-DD")
         if claim_until < now():
             fail(422, "schema", "claimUntil is in the past")
+    if end:  # nothing to claim once the window has closed
+        claim_until = min(claim_until, end) if claim_until else end
     network = {"category": "catering", **({"acceptors": acceptors} if acceptors else {})}
-    t = {"form": "voucher", "programme": f"urn:l-euro:programme:{batch_id}",
+    t = {"form": KINDS[kind], "programme": f"urn:l-euro:programme:{batch_id}",
          "issuer": {"id": issuer["id"]},
          "payers": [{"party": {"id": issuer["id"]}, "share": 1}],
-         "acceptanceNetwork": network, "unit": "EUR", "nominal": num(amount),
-         "goodsClass": {"scheme": "COICOP-2018", "code": code}, "divisible": bool(body.get("divisible", True)),
-         "validFrom": "load", "validUntil": f"P{days}D", "transferable": False, "convertible": False,
+         "acceptanceNetwork": network, "unit": unit, "nominal": num(amount),
+         "goodsClass": {"scheme": "COICOP-2018", "code": code}, "divisible": divisible,
+         "validFrom": iso(start) if start else "load", "validUntil": iso(end) if end else f"P{days}D",
+         "transferable": False, "convertible": False,
          "coverMode": "prepaid", "remainderRule": "extinguish",
          "signature": "DEMO-UNSIGNED", "revocationUri": f"{ORIGIN}/v0/revocation"}
     ENTITLEMENT_SCHEMA.validate({**t, "id": "urn:l-euro:entitlement:check", "holder": {"ref": "acct_check"},
@@ -956,7 +1012,8 @@ WHERE b.issuer_id=%s {extra} GROUP BY b.id ORDER BY b.created_at DESC
 def batch_view(r: dict) -> dict:
     t = r["template"]
     return {"id": r["id"], "title": r["title"], "amount": num(r["nominal"]), "unit": r["unit"],
-            "goodsClass": t["goodsClass"], "validUntil": t["validUntil"],
+            "kind": next(k for k, f in KINDS.items() if f == t["form"]),
+            "goodsClass": t["goodsClass"], "validFrom": t["validFrom"], "validUntil": t["validUntil"],
             "acceptors": (t.get("acceptanceNetwork") or {}).get("acceptors") or [],
             "claimUntil": iso(r["claim_until"]) if r["claim_until"] else None, "createdAt": iso(r["created_at"]),
             "counts": {k: r[k] for k in ("total", "issued", "claimed", "revoked", "unclaimed_expired", "used_up")},
@@ -983,12 +1040,32 @@ def issuer_create_batch(body: dict, leuro_issuer: str | None = Cookie(None)):
         bid = new_id("batch_")
         t, claim_until = batch_template(i, bid, body)
         cur.execute("INSERT INTO voucher_batches (id, issuer_id, title, template, nominal, unit, claim_until) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s)", (bid, i["id"], str(body["title"]).strip()[:120], Jsonb(t),
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s)", (bid, i["id"], t_title(body), Jsonb(t),
                                                      Decimal(str(t["nominal"])), t["unit"], claim_until))
         for k in range(body["count"]):
             cur.execute("INSERT INTO vouchers (code, batch_id, seq, status) VALUES (%s,%s,%s,'issued')",
                         (crypto.b64u(secrets.token_bytes(12)), bid, k + 1))
     return issuer_batch(bid, leuro_issuer=leuro_issuer)
+
+
+def t_title(body: dict) -> str:
+    return str(body["title"]).strip()[:120]
+
+
+BY_ACCEPTOR = """
+SELECT r.acceptor_id AS acceptor, a.name, count(*) AS redemptions,
+  sum((r.result->>'amount')::numeric) AS amount, min(r.created_at) AS first, max(r.created_at) AS last
+FROM redemptions r JOIN events ev ON ev.event_id=r.event_id
+JOIN vouchers v ON v.entitlement_id = ev.doc->>'entitlement' JOIN acceptors a ON a.id=r.acceptor_id
+WHERE v.batch_id=%s GROUP BY r.acceptor_id, a.name ORDER BY amount DESC
+"""
+
+
+def by_acceptor(conn, batch_id: str) -> list[dict]:
+    """Redemptions of a batch per acceptor (till): totals only, never per holder or voucher."""
+    return [{"acceptor": r["acceptor"], "name": r["name"], "redemptions": r["redemptions"],
+             "amount": num(r["amount"]), "first": iso(r["first"]), "last": iso(r["last"])}
+            for r in conn.execute(BY_ACCEPTOR, (batch_id,)).fetchall()]
 
 
 def own_batch(conn, issuer: dict, batch_id: str) -> dict:
@@ -1011,6 +1088,7 @@ def issuer_batch(batch_id: str, qr: int = 0, leuro_issuer: str | None = Cookie(N
     with db() as conn:
         i = current_issuer(conn, leuro_issuer)
         b = batch_view(own_batch(conn, i, batch_id))
+        b["byAcceptor"] = by_acceptor(conn, batch_id)
         vs = batch_vouchers(conn, batch_id)
     out = []
     for v in vs:
@@ -1033,6 +1111,25 @@ def issuer_batch_csv(batch_id: str, leuro_issuer: str | None = Cookie(None)):
         for v in vs]
     return PlainTextResponse("\n".join(lines) + "\n", media_type="text/csv; charset=utf-8", headers={
         "Content-Disposition": f'attachment; filename="l-euro-{batch_id}.csv"'})
+
+
+@app.get("/v0/issuer/batches/{batch_id}/report.csv")
+def issuer_batch_report(batch_id: str, leuro_issuer: str | None = Cookie(None)):
+    """Accounting report of a batch: totals, and redemptions per acceptor (till)."""
+    with db() as conn:
+        i = current_issuer(conn, leuro_issuer)
+        b = batch_view(own_batch(conn, i, batch_id))
+        rows = by_acceptor(conn, batch_id)
+    c, t = b["counts"], b["totals"]
+    lines = ["section,key,value",
+             f"batch,id,{b['id']}", f"batch,title,\"{b['title'].replace(chr(34), chr(39))}\"",
+             f"batch,unit,{b['unit']}", f"batch,nominal,{b['amount']}"]
+    lines += [f"counts,{k},{v}" for k, v in c.items()] + [f"totals,{k},{v}" for k, v in t.items()]
+    lines += ["", "acceptor,name,redemptions,amount,first,last"]
+    lines += [f"{r['acceptor']},\"{r['name'].replace(chr(34), chr(39))}\",{r['redemptions']},{r['amount']},"
+              f"{r['first']},{r['last']}" for r in rows]
+    return PlainTextResponse("\n".join(lines) + "\n", media_type="text/csv; charset=utf-8", headers={
+        "Content-Disposition": f'attachment; filename="l-euro-{batch_id}-report.csv"'})
 
 
 @app.post("/v0/issuer/batches/{batch_id}/revoke")

@@ -130,3 +130,48 @@ def test_issuer_logs_in_with_passkey(client):
     assert r.status_code == 200 and r.json()["name"] == "C"
     assert client.get("/v0/issuer/me", cookies=dict(client.cookies)).json()["name"] == "C"
     client.cookies.clear()
+
+
+def test_coupon_of_portions(client):
+    _, ck = issuer(client)
+    b = batch(client, ck, kind="coupon", portions=2, amount=None)
+    assert b["unit"] == "count" and b["amount"] == 2 and b["kind"] == "coupon"
+    pk, r = enrol_with(client, b["vouchers"][0]["code"])
+    acct = r.json()["account"]
+    for _ in range(2):
+        assert pay(client, pk, acct, demo_req(client, "demo-coupon-lunch")).status_code == 200
+    assert pay(client, pk, acct, demo_req(client, "demo-coupon-lunch")).status_code == 402
+    # EUR items are not covered by a coupon.
+    assert pay(client, pk, acct, demo_req(client)).status_code == 402
+    d = client.get(f"/v0/issuer/batches/{b['id']}", cookies=ck).json()
+    assert d["counts"]["used_up"] == 1 and d["totals"]["redeemed"] == 2
+    assert d["byAcceptor"][0]["redemptions"] == 2 and d["byAcceptor"][0]["amount"] == 2
+
+
+def test_ticket_only_inside_its_window(client):
+    from datetime import datetime, timedelta, timezone
+    _, ck = issuer(client)
+    t = datetime.now(timezone.utc)
+    later = batch(client, ck, kind="ticket", validFrom=main.iso(t + timedelta(hours=1)),
+                  validTo=main.iso(t + timedelta(hours=3)))
+    assert later["vouchers"][0]["status"] == "issued"
+    pk, r = enrol_with(client, later["vouchers"][0]["code"])
+    acct = r.json()["account"]
+    assert pay(client, pk, acct, demo_req(client, "demo-coupon-lunch")).status_code == 402  # not yet
+    now_b = batch(client, ck, kind="ticket", validFrom=main.iso(t - timedelta(minutes=5)),
+                  validTo=main.iso(t + timedelta(hours=2)))
+    assert claim(client, pk, acct, now_b["vouchers"][0]["code"]).status_code == 200
+    assert pay(client, pk, acct, demo_req(client, "demo-coupon-lunch")).status_code == 200
+    assert pay(client, pk, acct, demo_req(client, "demo-coupon-lunch")).status_code == 402  # single entry
+    assert client.post("/v0/issuer/batches", cookies=ck, json={"title": "x", "kind": "ticket", "count": 1}).status_code == 422
+
+
+def test_reports(client):
+    _, ck = issuer(client)
+    b = batch(client, ck)
+    pk, r = enrol_with(client, b["vouchers"][0]["code"])
+    assert pay(client, pk, r.json()["account"], demo_req(client)).status_code == 200
+    rep = client.get(f"/v0/issuer/batches/{b['id']}/report.csv", cookies=ck).text
+    assert f"{main.DEMO_ACCEPTOR}," in rep and "totals,redeemed,5.2" in rep
+    till = client.get("/v0/demo/acceptor/report").json()
+    assert any(i["offer"] == "demo-lunch-1" and i["redemptions"] >= 1 for i in till["items"])

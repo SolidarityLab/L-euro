@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS entitlements (
   created_at  timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS entitlements_account ON entitlements(account_ref);
+-- Start of validity when it is a fixed time (tickets, time windows); NULL = from loading.
+ALTER TABLE entitlements ADD COLUMN IF NOT EXISTS valid_from timestamptz;
 
 -- Append-only event log; per account a hash chain (spec 6.1).
 CREATE TABLE IF NOT EXISTS events (
