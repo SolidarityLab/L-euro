@@ -68,6 +68,14 @@ CREATE TABLE IF NOT EXISTS redemptions (
   created_at  timestamptz NOT NULL DEFAULT now()
 );
 
+-- Demo only: requests of the demo till, so that its QR code can carry a short
+-- reference instead of the whole signed request.
+CREATE TABLE IF NOT EXISTS demo_requests (
+  nonce       text PRIMARY KEY,
+  request     jsonb NOT NULL,
+  expires_at  timestamptz NOT NULL
+);
+
 -- Short-lived WebAuthn ceremonies.
 CREATE TABLE IF NOT EXISTS sessions (
   id          text PRIMARY KEY,

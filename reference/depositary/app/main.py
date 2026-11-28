@@ -510,9 +510,25 @@ def demo_request(body: dict):
            "amount": o["amount"], "unit": "EUR", "goodsClass": DEMO_GOODS,
            "nonce": crypto.b64u(secrets.token_bytes(16)), "issuedAt": iso(t), "expiresAt": iso(t + timedelta(seconds=120))}
     req["acceptorSignature"] = crypto.sign_detached(priv, k["kid"], req)
-    url = f"{ORIGIN}/app/#r={crypto.b64u(json.dumps(req, separators=(',', ':'), ensure_ascii=False).encode())}"
-    svg = segno.make(url, error="l").svg_inline(scale=4, border=2)
-    return {"request": req, "url": url, "qrSvg": svg}
+    with db() as conn:
+        conn.execute("DELETE FROM demo_requests WHERE expires_at < now() - interval '1 hour'")
+        conn.execute("INSERT INTO demo_requests (nonce, request, expires_at) VALUES (%s,%s,%s)",
+                     (req["nonce"], Jsonb(req), parse_time(req["expiresAt"])))
+    # The full request (`#r=`) makes a QR code too dense for many phone cameras,
+    # so the demo till shows a short reference (`#q=`) that the holder app resolves.
+    url = f"{ORIGIN}/app/#q={req['nonce']}"
+    full_url = f"{ORIGIN}/app/#r={crypto.b64u(json.dumps(req, separators=(',', ':'), ensure_ascii=False).encode())}"
+    svg = segno.make(url, error="m").svg_inline(scale=6, border=3, omitsize=True)
+    return {"request": req, "url": url, "fullUrl": full_url, "qrSvg": svg}
+
+
+@app.get("/v0/demo/request/{nonce}")
+def demo_request_get(nonce: str):
+    with db() as conn:
+        row = conn.execute("SELECT request FROM demo_requests WHERE nonce=%s", (nonce,)).fetchone()
+    if not row:
+        fail(404, "not_found", "unknown or expired demo request")
+    return row["request"]
 
 
 # --- pages ------------------------------------------------------------------
