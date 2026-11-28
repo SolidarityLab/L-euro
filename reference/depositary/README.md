@@ -25,7 +25,7 @@ Not yet implemented:
 
 With `DEMO=1` (the default) the node also offers:
 - `/app/`: holder web app. It creates a holder account with a passkey and loads a €50 test voucher (goods class COICOP-2018 11.1, 30 days).
-- `/app/acceptor`: demo till of a test kitchen. It signs redemption requests with a key that the node generates for this test acceptor, and shows them as a QR code.
+- `/app/acceptor`: demo till of a test kitchen. It signs redemption requests with a key that the node generates for this test acceptor. Its QR code carries a short reference (`/app/#q=<nonce>`) that the holder app resolves through `GET /v0/demo/request/{nonce}`, because the full signed request (`/app/#r=…`, also accepted) is too dense for many phone cameras.
 
 Scan the QR code with the phone camera, confirm with the passkey, and the till shows the payment as confirmed.
 
