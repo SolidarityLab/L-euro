@@ -382,6 +382,115 @@ def find_entitlement(conn, account: str, req: dict):
     return None
 
 
+def check_offer(conn, acc: dict, req: dict):
+    """Offer-version registry check (supplier interface v0.4, section 6)."""
+    ov = conn.execute("SELECT * FROM offer_versions WHERE acceptor_id=%s AND offer_hash=%s",
+                      (acc["id"], req["offer"]["offerHash"])).fetchone()
+    if not ov:
+        if acc["registered_offers_only"]:
+            fail(400, "offer_unknown", "this offer version is not registered at the depositary")
+        return None
+    t = now()
+    if (ov["valid_from"] and ov["valid_from"] > t) or (ov["valid_until"] and ov["valid_until"] < t):
+        fail(400, "offer_expired", "this offer version is not valid now")
+    if ov["available"] is not None and ov["available"] <= 0:
+        fail(409, "sold_out", "no availability left for this offer")
+    return ov
+
+
+def relay_store(conn, req: dict):
+    conn.execute("DELETE FROM relayed_requests WHERE expires_at < now() - interval '1 hour'")
+    conn.execute("INSERT INTO relayed_requests (nonce, acceptor_id, request, expires_at) VALUES (%s,%s,%s,%s) "
+                 "ON CONFLICT (nonce) DO NOTHING",
+                 (req["nonce"], req["acceptor"], Jsonb(req), parse_time(req["expiresAt"])))
+
+
+def get_relayed(nonce: str):
+    with db() as conn:
+        row = conn.execute("SELECT request FROM relayed_requests WHERE nonce=%s", (nonce,)).fetchone()
+    if not row:
+        fail(404, "not_found", "unknown or expired request")
+    return row["request"]
+
+
+@app.post("/v0/requests")
+def relay_request(body: dict):
+    """Acceptor systems post a signed redemption request and get a short QR reference."""
+    req = body.get("request") or {}
+    with db() as conn:
+        acc = check_request(conn, req)
+        check_offer(conn, acc, req)
+        relay_store(conn, req)
+    return {"nonce": req["nonce"], "url": f"{ORIGIN}/app/#q={req['nonce']}"}
+
+
+@app.get("/v0/requests/{nonce}")
+def relayed_request(nonce: str):
+    return get_relayed(nonce)
+
+
+@app.post("/v0/offer-versions")
+def register_offer_version(body: dict):
+    """Register the hash of a signed offer version, with optional validity and availability."""
+    rec, sig = body.get("record") or {}, body.get("signature") or ""
+    for k in ("acceptor", "offer", "version", "offerHash"):
+        if not isinstance(rec.get(k), (str, int)) or rec.get(k) == "":
+            fail(422, "schema", f"record.{k} is required")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", str(rec["offerHash"])):
+        fail(422, "schema", "offerHash must be base64url SHA-256")
+    avail = rec.get("available")
+    if avail is not None and (not isinstance(avail, int) or avail < 0):
+        fail(422, "schema", "available must be a non-negative integer")
+    with db() as conn:
+        acc = conn.execute("SELECT * FROM acceptors WHERE id=%s", (rec["acceptor"],)).fetchone()
+        if not acc:
+            fail(400, "acceptor", "acceptor is not registered at this depositary")
+        if not crypto.verify_detached(crypto.jwk_to_public(acc["jwk"]), sig, rec):
+            fail(400, "signature", "signature over the record is invalid")
+        conn.execute(
+            """INSERT INTO offer_versions (acceptor_id, offer_hash, offer, version, valid_from, valid_until,
+               available, record, signature) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+               ON CONFLICT (acceptor_id, offer_hash) DO UPDATE SET valid_from=EXCLUDED.valid_from,
+               valid_until=EXCLUDED.valid_until, available=EXCLUDED.available, record=EXCLUDED.record,
+               signature=EXCLUDED.signature, updated_at=now()""",
+            (acc["id"], rec["offerHash"], str(rec["offer"]), str(rec["version"]),
+             parse_time(rec["validFrom"]) if rec.get("validFrom") else None,
+             parse_time(rec["validUntil"]) if rec.get("validUntil") else None,
+             avail, Jsonb(rec), sig))
+    return {"registered": True, "offerHash": rec["offerHash"], "available": avail}
+
+
+@app.get("/v0/offer-versions/{acceptor_id}/{offer_hash}")
+def get_offer_version(acceptor_id: str, offer_hash: str):
+    with db() as conn:
+        row = conn.execute("SELECT offer, version, offer_hash, valid_from, valid_until, available "
+                           "FROM offer_versions WHERE acceptor_id=%s AND offer_hash=%s",
+                           (acceptor_id, offer_hash)).fetchone()
+    if not row:
+        fail(404, "not_found", "unknown offer version")
+    return row
+
+
+@app.post("/v0/demo/acceptors")
+def demo_register_acceptor(body: dict):
+    """Demo mode: a reference supplier app registers a supplier's public key."""
+    if not DEMO:
+        fail(404, "not_found", "demo disabled")
+    aid = str(body.get("id", ""))
+    if not re.fullmatch(r"urn:l-euro:demo:supplier:[A-Za-z0-9_-]{6,64}", aid):
+        fail(422, "schema", "id must look like urn:l-euro:demo:supplier:<id>")
+    jwk = body.get("jwk") or {}
+    crypto.jwk_to_public(jwk)
+    jwk = {k: jwk[k] for k in ("kty", "crv", "x", "y")}
+    with db() as conn:
+        n = conn.execute("SELECT count(*) AS n FROM acceptors WHERE id LIKE 'urn:l-euro:demo:supplier:%%'").fetchone()["n"]
+        if n >= 200:
+            fail(429, "demo_full", "demo supplier limit reached")
+        conn.execute("INSERT INTO acceptors (id, name, jwk, kid, registered_offers_only) VALUES (%s,%s,%s,%s,true)",
+                     (aid, str(body.get("name", aid))[:120], Jsonb(jwk), crypto.jwk_thumbprint(jwk)))
+    return {"id": aid, "kid": crypto.jwk_thumbprint(jwk)}
+
+
 @app.post("/v0/redeem/start")
 def redeem_start(body: dict):
     req, account = body.get("request") or {}, body.get("account")
@@ -391,6 +500,7 @@ def redeem_start(body: dict):
         if done:
             return {"status": "redeemed", "result": public_result(done["result"])}
         acc = check_request(conn, req)
+        check_offer(conn, acc, req)
         ent = find_entitlement(conn, account, req)
         if not ent:
             fail(402, "not_covered", "no entitlement covers this goods class and amount")
@@ -446,6 +556,13 @@ def redeem_finish(body: dict):
         amount = Decimal(str(req["amount"]))
         if ent["status"] != "loaded" or ent["balance"] < amount:
             fail(402, "not_covered", "balance no longer covers the amount")
+        ov = cur.execute("SELECT available FROM offer_versions WHERE acceptor_id=%s AND offer_hash=%s FOR UPDATE",
+                         (req["acceptor"], req["offer"]["offerHash"])).fetchone()
+        if ov and ov["available"] is not None:
+            if ov["available"] <= 0:
+                fail(409, "sold_out", "no availability left for this offer")
+            cur.execute("UPDATE offer_versions SET available=available-1 WHERE acceptor_id=%s AND offer_hash=%s",
+                        (req["acceptor"], req["offer"]["offerHash"]))
         after = ent["balance"] - amount
         status = "loaded" if after > 0 else "redeemed"
         cur.execute("UPDATE entitlements SET balance=%s, status=%s WHERE id=%s", (after, status, ent["id"]))
@@ -511,9 +628,7 @@ def demo_request(body: dict):
            "nonce": crypto.b64u(secrets.token_bytes(16)), "issuedAt": iso(t), "expiresAt": iso(t + timedelta(seconds=120))}
     req["acceptorSignature"] = crypto.sign_detached(priv, k["kid"], req)
     with db() as conn:
-        conn.execute("DELETE FROM demo_requests WHERE expires_at < now() - interval '1 hour'")
-        conn.execute("INSERT INTO demo_requests (nonce, request, expires_at) VALUES (%s,%s,%s)",
-                     (req["nonce"], Jsonb(req), parse_time(req["expiresAt"])))
+        relay_store(conn, req)
     # The full request (`#r=`) makes a QR code too dense for many phone cameras,
     # so the demo till shows a short reference (`#q=`) that the holder app resolves.
     url = f"{ORIGIN}/app/#q={req['nonce']}"
@@ -524,11 +639,7 @@ def demo_request(body: dict):
 
 @app.get("/v0/demo/request/{nonce}")
 def demo_request_get(nonce: str):
-    with db() as conn:
-        row = conn.execute("SELECT request FROM demo_requests WHERE nonce=%s", (nonce,)).fetchone()
-    if not row:
-        fail(404, "not_found", "unknown or expired demo request")
-    return row["request"]
+    return get_relayed(nonce)
 
 
 # --- pages ------------------------------------------------------------------

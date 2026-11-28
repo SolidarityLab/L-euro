@@ -7,6 +7,11 @@
   hash-chained event log and channel A redemption with the evidence of §7.6,
   plus a demo till and holder web app. The specification and schemas are
   unchanged.
+- `reference/supplier/`: reference supplier dashboard (prototype). Suppliers
+  sign in with a passkey, create products as signed offer versions
+  (`canonicalText`, `offerHash`, optional `recipeHash`) and issue QR codes. The
+  depositary gains an offer-version registry with availability and a request
+  relay for short QR links.
 
 ## v0.1.1-draft — 2026-11-27
 

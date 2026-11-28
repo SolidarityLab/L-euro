@@ -68,12 +68,30 @@ CREATE TABLE IF NOT EXISTS redemptions (
   created_at  timestamptz NOT NULL DEFAULT now()
 );
 
--- Demo only: requests of the demo till, so that its QR code can carry a short
--- reference instead of the whole signed request.
-CREATE TABLE IF NOT EXISTS demo_requests (
+-- Signed redemption requests relayed for a short QR reference (/app/#q=<nonce>).
+DROP TABLE IF EXISTS demo_requests;
+CREATE TABLE IF NOT EXISTS relayed_requests (
   nonce       text PRIMARY KEY,
+  acceptor_id text NOT NULL REFERENCES acceptors(id),
   request     jsonb NOT NULL,
   expires_at  timestamptz NOT NULL
+);
+
+-- Registry of offer-version hashes (supplier interface draft v0.4, section 6).
+-- Only the hash, the reference and the promised availability: never the offer text.
+ALTER TABLE acceptors ADD COLUMN IF NOT EXISTS registered_offers_only boolean NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS offer_versions (
+  acceptor_id text NOT NULL REFERENCES acceptors(id),
+  offer_hash  text NOT NULL,
+  offer       text NOT NULL,
+  version     text NOT NULL,
+  valid_from  timestamptz,
+  valid_until timestamptz,
+  available   integer CHECK (available >= 0),
+  record      jsonb NOT NULL,
+  signature   text NOT NULL,
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (acceptor_id, offer_hash)
 );
 
 -- Short-lived WebAuthn ceremonies.

@@ -154,7 +154,7 @@ async function route() {
   const q = location.hash.match(/[#&]q=([A-Za-z0-9_-]+)/);
   let req = null;
   if (m) { try { req = JSON.parse(new TextDecoder().decode(unb64u(m[1]))); } catch { say("Невалиден QR код.", "err"); } }
-  else if (q) { try { req = await api("/v0/demo/request/" + q[1]); } catch { say("Заявката е изтекла или не съществува. Поискай нов QR код.", "err"); } }
+  else if (q) { try { req = await api("/v0/requests/" + q[1]); } catch { say("Заявката е изтекла или не съществува. Поискай нов QR код.", "err"); } }
   show("enrol", !acct);
   if (!acct) { if (req) say("Първо създай партида. След това заявката ще се покаже за потвърждение.", ""); return; }
   try { await loadAccount(acct); } catch (e) { say("Партидата не е намерена на този възел.", "err"); show("enrol"); return; }

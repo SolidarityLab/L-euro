@@ -13,6 +13,8 @@ It is **not production software** and demo entitlements have no monetary value.
 | §7.2 Passkey | WebAuthn registration with `userVerification: required`. Only the public key, the credential ID and the counter are stored. |
 | §7.3 Channel A | The acceptor's request is validated against `schemas/redemption-request.schema.json`. The depositary checks the detached JWS (ES256 over JCS, RFC 7515 App. F + RFC 8785), the time window (≤ 300 s), the nonce and the goods class. The WebAuthn challenge is `SHA-256(JCS(request) ‖ entitlement id ‖ depositary nonce)`. The debit is atomic, and the nonce is the idempotency key. |
 | §7.6 Evidence | A `redeem` event records `offerHash`, `acceptorSignature`, credential ID, `authenticatorData`, `clientDataJSON` and the signature, the amount and the balance after. |
+| Offer registry (draft v0.4 §6) | `POST /v0/offer-versions` stores the signed hash of an offer version with optional validity and `available` count, never the text. Acceptors created by the [supplier app](../supplier/) are registered-offers-only. Each redemption decrements `available`, and the depositary answers `sold_out` at zero. |
+| Request relay | `POST /v0/requests` checks a signed request and keeps it for its validity, so that a QR code can carry the short link `/app/#q=<nonce>`. |
 | §7 Disclosure | The acceptor's status endpoint returns the confirmation only, not the holder's balance. |
 
 Not yet implemented:
@@ -25,6 +27,7 @@ Not yet implemented:
 
 With `DEMO=1` (the default) the node also offers:
 - `/app/`: holder web app. It creates a holder account with a passkey and loads a €50 test voucher (goods class COICOP-2018 11.1, 30 days).
+- `POST /v0/demo/acceptors`: the reference supplier app registers a supplier's public key here.
 - `/app/acceptor`: demo till of a test kitchen. It signs redemption requests with a key that the node generates for this test acceptor. Its QR code carries a short reference (`/app/#q=<nonce>`) that the holder app resolves through `GET /v0/demo/request/{nonce}`, because the full signed request (`/app/#r=…`, also accepted) is too dense for many phone cameras.
 
 Scan the QR code with the phone camera, confirm with the passkey, and the till shows the payment as confirmed.
