@@ -48,6 +48,28 @@ Wallet (EUDI Wallet) is planned as an additional channel.
   Eclipse) is a legitimation layer: the input is working software, the output is
   a standard.
 
+## Direction
+
+The position above describes the current stage: a protocol for entitlements and
+a reference implementation on a test node. The long-term direction is wider.
+L-euro is to evolve into an **open-source European integration of the whole
+transactional layer**: entitlements, wallets for credentials and, at a later
+stage, payment systems. The aim is that regulatory requirements on businesses
+and people are met automatically, on an open European architecture, in the
+same way that a report to an authority is already an extract of the event
+record.
+
+This is a roadmap, not a capability available today. The principles above
+stay in force along the way:
+
+- **L-euro connects, it does not replace.** Credentials are issued by wallets
+  and their attestation providers; payments run through licensed payment
+  service providers. L-euro does not issue identity or attributes and does not
+  become a payment institution.
+- **The pseudonymous layer stays separate** from invoicing and payments.
+- **A thin core.** Each extension is added as a profile on an existing standard,
+  through the governance process in [GOVERNANCE.md](GOVERNANCE.md).
+
 ## What is in this repository
 
 | Path | Content | Licence |
