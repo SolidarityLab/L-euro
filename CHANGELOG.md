@@ -16,6 +16,14 @@
   window); issuers get a print file, a links CSV and an accounting report
   with redemptions per acceptor; the demo till shows its daily report.
 
+- Long-term direction added to the README (EN, BG) and to the position paper
+  (new section 4.11): L-euro is to evolve into an open-source European
+  integration of the whole transactional layer (entitlements, credential
+  wallets, later payment systems) that automates regulatory compliance for
+  businesses and people. Framed as a roadmap, not a current capability; the
+  existing positions are unchanged. The specification and schemas are
+  unchanged.
+
 ## v0.1.1-draft — 2026-11-27
 
 Position paper v0.2 (Bulgarian). The specification and schemas are unchanged.
